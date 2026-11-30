@@ -176,14 +176,18 @@ The link layer's security does not depend on the host, and the transport keeps i
 - **The encryption procedure.** From the central's `LL_ENC_REQ` or `LL_PAUSE_ENC_REQ` until the procedure finished,
   the central may send only the procedure's next PDU or `LL_TERMINATE_IND` (Core, Vol 6, Part B, 5.1.3). Anything
   else ends the link with MIC Failure (0x3D), as the specification asks and Zephyr does; data is never acknowledged.
-  The one exception is the specification's own (5.1.3.1): once our `LL_ENC_RSP` is queued, an `LL_UNKNOWN_RSP` that
-  answers a procedure this side started and that still waits (feature exchange, PHY, data length, connection
-  parameters, ping) ends that procedure with Unsupported Remote Feature (0x1A). During a key refresh it counts only
-  when it arrives encrypted, so an unauthenticated packet cannot switch off LE 2M or data length for the rest of the
-  link. A host without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing, 0x06), and the link goes on
-  unencrypted with no Encryption Change for the host, which gave the answer itself (as Zephyr; Core, Vol 6, Part D,
-  6.7); after a pause the link layer ends the link with `LL_TERMINATE_IND` and 0x06 instead (5.1.3.1), which
-  the host learns from Disconnection Complete with that reason.
+  The one exception is a refusal of a procedure this side started and that still waits (feature exchange, PHY, data
+  length, connection parameters, ping): an `LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND` or `LL_REJECT_IND` the central sends
+  for a request of ours that crossed its own, which the specification expects after our `LL_ENC_RSP` (5.1.3.1) and
+  Zephyr takes in every phase. It ends that procedure as at any other time, nothing answers it, and the encryption
+  procedure goes on; one that names nothing of ours that runs still ends the link. On a link that was encrypted
+  before, while encryption pauses and during a key refresh, it counts only when it arrives encrypted, so an
+  unauthenticated packet cannot switch off LE 2M, the data length or the parameter request for the rest of the link;
+  Zephyr takes it plain as well. A host without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing,
+  0x06), and the link goes on unencrypted with no Encryption Change for the host, which gave the answer itself (as
+  Zephyr; Core, Vol 6, Part D, 6.7); after a pause the link layer ends the link with `LL_TERMINATE_IND` and 0x06
+  instead (5.1.3.1), which the host learns from Disconnection Complete with that reason. The key request reaches the
+  host only after the link's connection complete event, also when a full event queue held that event back.
 - **Keys.** The long term key of LE Long Term Key Request Reply goes to the link layer, which overwrites it once the
   session key is derived, or when the link ends. The session key, IVs and CCM state are overwritten when the link
   ends, the resolving list's identity resolving keys when the host removes them or on a reset. The transport overwrites
@@ -218,7 +222,15 @@ host side.
 - **Connections** as peripheral, with channel selection algorithm 1 or 2. Every LL control procedure a central starts
   is answered; the link layer starts the feature exchange, the PHY update to LE 2M (unless the central's features
   name neither LE 2M nor LE Coded) and, on request, the connection parameters request, data length, version exchange
-  and LE ping. A link whose central sends nothing in its first six
+  and LE ping. A central that answers a procedure of ours with `LL_UNKNOWN_RSP` ends it with Unsupported Remote
+  Feature (0x1A), reported where the procedure reports, and is not asked for it again on the link: a later LE Set PHY
+  or LE Read Remote Features completes at once with 0x1A, LE Connection Update is refused with 0x1A (the host can
+  send the L2CAP request instead), and the data length is not offered again. Zephyr does the same for all but the
+  feature exchange, which it asks for again; a central without it on the link refuses it again, so it is not asked
+  here. LE Ping is asked again when it is due, as the unknown response is an authenticated packet too, and an unknown
+  response to our `LL_VERSION_IND`, which every link layer has, ends the link with LMP PDU Not Allowed (0x24), as in
+  Zephyr. A refusal that names nothing of ours that runs changes nothing. A link whose central sends nothing in its
+  first six
   intervals ends with 0x3E; the supervision timeout runs from the central's first packet, and starts again with the
   new timeout at the instant of a connection update (Core, Vol 6, Part B, 5.1.1; as Zephyr).
 - **What the central sends** is taken as Zephyr takes it. A central's `LL_PHY_REQ` is answered with `LL_PHY_RSP` and
@@ -306,11 +318,17 @@ a `Connection` 1248 and the link layer task's future 2120 on thumbv6m ([`src/chi
 - The signal strength read with a late answer is left out of the averaged RSSI and the power control.
 - The supervision timer starts again at the instant of a connection update, with the new timeout, instead of
   counting that timeout from the last packet before the instant.
-- An `LL_UNKNOWN_RSP` for a procedure of ours that arrives while the central's encryption procedure runs ends that
-  procedure with 0x1A instead of the link (Core, Vol 6, Part B, 5.1.3.1), within the limits above; an unknown
-  response that names the central's own PHY procedure no longer ends it.
+- An `LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND` or `LL_REJECT_IND` for a procedure of ours that arrives while the
+  central's encryption procedure runs ends that procedure instead of the link (Core, Vol 6, Part B, 5.1.3.1), within
+  the limits above (plain only on the first start); an unknown response that names the central's own PHY procedure
+  no longer ends it.
 - A PDU the encryption procedure does not allow ends the link with MIC Failure (0x3D) instead of 0x24.
-- An encryption event the link layer held back for lack of room is queued before the link's end is reported.
+- An encryption event the link layer held back for lack of room is queued before the link's end is reported, and
+  holds back the next key request, so the kind of each start stays with its event.
+- A procedure of ours the central answered as unknown is not asked for again on the link, and the host's requests
+  for it complete at once with 0x1A; an unknown response to our version indication ends the link with 0x24. A
+  refusal that names nothing of ours that runs no longer marks a procedure that never started as done.
+- The key request waits behind a retained link start instead of overtaking it.
 - A central's `LL_PHY_REQ` that names no PHY this side has gets `LL_PHY_RSP` instead of `LL_REJECT_EXT_IND` with
   0x20. Reserved channel map bits no longer refuse a connection request or end the link, and are cleared from the
   map `ConnectInd` hands on. A PDU of the reserved LLID, or a Start or Control PDU without payload, is acknowledged and

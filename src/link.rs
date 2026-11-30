@@ -2001,7 +2001,9 @@ impl<'shared> Link<'shared> {
         Ok(())
     }
 
-    /// Asks for the central's features; [`Event::RemoteFeatures`] answers.
+    /// Asks for the central's features; [`Event::RemoteFeatures`] answers,
+    /// at once with Unsupported Remote Feature (0x1A) once the central
+    /// answered our feature exchange on the link as unknown.
     ///
     /// # Errors
     ///
@@ -2077,7 +2079,8 @@ impl<'shared> Link<'shared> {
     /// [`Error::Gone`] if the link ended, [`Error::Invalid`] for parameters
     /// out of range, [`Error::Disallowed`] until the previous request
     /// reported its outcome, [`Error::UnsupportedRemote`] if the central
-    /// lacks the procedure: the host then sends the L2CAP request.
+    /// lacks the procedure, by its features or as it answered our request
+    /// as unknown: the host then sends the L2CAP request.
     #[inline]
     pub fn request_params(&self, epoch: Epoch, range: ParamRange) -> Result<(), Error> {
         let valid = range.is_valid();
@@ -2294,7 +2297,9 @@ impl<'shared> Link<'shared> {
     }
 
     /// Asks for other PHYs on the link, as [`Self::set_default_phy`] takes
-    /// them. [`Event::PhyUpdated`] reports the outcome.
+    /// them. [`Event::PhyUpdated`] reports the outcome, at once with
+    /// Unsupported Remote Feature (0x1A) once the central answered our PHY
+    /// request on the link as unknown.
     ///
     /// # Errors
     ///
