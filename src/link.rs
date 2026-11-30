@@ -543,6 +543,9 @@ pub enum Event {
     },
     /// The central asks for these connection parameters; answer with
     /// [`Link::reply_params`]. Only with [`Link::set_host_decides_params`].
+    /// A request that moves the anchor points alone (its longest interval,
+    /// latency and timeout those in use) is answered by the link layer and
+    /// never raises this event (Core, Vol 6, Part B, 5.1.7.2).
     ParamsRequested(ParamRange),
     /// The connection parameters changed, or a request of the host for them
     /// ended with the status.
@@ -2494,7 +2497,10 @@ impl<'shared> Link<'shared> {
 
     /// Lets the host decide on a central's connection parameter requests
     /// with [`Event::ParamsRequested`] and [`Self::reply_params`]. Without
-    /// it the link layer accepts any valid request.
+    /// it the link layer accepts any valid request. A request that moves the
+    /// anchor points alone (its longest interval, latency and timeout those
+    /// in use) is answered by the link layer either way and never raises
+    /// the event (Core, Vol 6, Part B, 5.1.7.2).
     #[inline]
     pub fn set_host_decides_params(&self, decides: bool) { self.shared.host_decides.store(decides, Ordering::Relaxed); }
 
