@@ -982,14 +982,6 @@ pub struct Connection {
     pending:                Ring<Pending, RX_SLOTS>,
     /// PHY both ways.
     phy:                    Phy,
-    /// The slowest PHY the running PHY procedure may move this side's
-    /// transmissions to at its instant, LE 1M from LE 2M, or LE Coded with
-    /// this side's coding: from our `LL_PHY_REQ` or `LL_PHY_RSP` that offers
-    /// it, or the central's `LL_PHY_UPDATE_IND` that names it, until the
-    /// instant or the procedure's end. The PDUs prepared meanwhile fit its
-    /// effective time as well ([`Self::tx_payload_max`]), as one
-    /// unacknowledged at the instant goes out again on it.
-    phy_ahead:              Option<Phy> = None,
     /// The PHY update this side asks for.
     phy_request:            Request = Request::NotStarted,
     /// The side that started the running PHY procedure: the central's
@@ -1001,6 +993,16 @@ pub struct Connection {
     phy_status:             Option<u8> = None,
     /// PHY change and its instant.
     phy_update:             Option<(Phy, u16)>,
+    /// The PHYs, as a link layer PHY bit field, the running PHY procedure
+    /// may move this side's transmissions to at its instant and that may
+    /// take fewer octets in their effective time than the PHY this side
+    /// sends on ([`Self::expect_tx_phys`]): from our `LL_PHY_REQ` or
+    /// `LL_PHY_RSP` that offers them, or the central's `LL_PHY_UPDATE_IND`
+    /// that names one, until the instant or the procedure's end. The PDUs
+    /// prepared meanwhile fit each one's effective time as well
+    /// ([`Self::tx_payload_max`]), as one unacknowledged at the instant goes
+    /// out again on the PHY the update names.
+    phys_ahead:             u8 = 0,
     /// Response deadline of our `LL_PING_REQ` (Core, Vol 6, Part B, 5.2).
     ping_request:           Option<At> = None,
     /// Transmit power control, per PHY.
@@ -1251,7 +1253,7 @@ impl Connection {
             self.phy = phy;
             self.tx_phy = self.next_tx_phy;
             // The procedure's hold on the PDUs' length ends with it.
-            self.phy_ahead = None;
+            self.phys_ahead = 0;
             shared.set_phys(self.phy.hci(), self.tx_phy.hci());
             self.host_phy = None;
             shared.complete_query(QUERY_PHY);
@@ -2138,24 +2140,19 @@ impl Connection {
     }
 
     /// Notes the PHYs of the bit field `phys` the running PHY procedure may
-    /// move this side's transmissions to, by the slowest of them that is
-    /// slower than the one this side sends on, which
-    /// [`Self::tx_payload_max`] then fits the PDUs to as well: LE Coded with
-    /// this side's coding if bit 2 is among them and this side does not send
-    /// on it yet, else LE 1M if bit 0 is among them and this side sends on
-    /// LE 2M; none otherwise. Zephyr's `pu_select_phy_timing_restrict`
-    /// (`ull_llcp_phy.c`) likewise maps LE 1M and LE 2M to LE 1M, and any
-    /// with LE Coded to LE Coded.
+    /// move this side's transmissions to, which [`Self::tx_payload_max`]
+    /// then fits the PDUs to as well: every one of them but the PHY this
+    /// side sends on, and LE 2M only from LE Coded, as it takes at least as
+    /// many octets as LE 1M in the same effective time. No one of them
+    /// stands for the others: LE Coded with S=8 takes the fewest, but with
+    /// S=2 it takes more in its least effective time, 2704 us, than LE 1M
+    /// in one below about 1200 us, and from LE Coded both LE 1M and LE 2M
+    /// may take fewer. Zephyr's `pu_select_phy_timing_restrict`
+    /// (`ull_llcp_phy.c`) likewise holds the PDUs to the time of the PHY
+    /// ahead, but picks a single one, LE Coded whenever it is among them.
     const fn expect_tx_phys(&mut self, phys: u8) {
-        #[cfg(feature = "coded-phy")]
-        {
-            let coded = Phy::coded(self.coding);
-            if phys & coded.bit() != 0 && !self.tx_phy.is_coded() {
-                self.phy_ahead = Some(coded);
-                return;
-            }
-        }
-        self.phy_ahead = if phys & Phy::M1.bit() != 0 && matches!(self.tx_phy, Phy::M2) { Some(Phy::M1) } else { None };
+        let faster = if matches!(self.tx_phy, Phy::M1) { Phy::M2.bit() } else { 0 };
+        self.phys_ahead = phys & !self.tx_phy.bit() & !faster;
     }
 
     /// Access address time expected at the current event from the last
@@ -4020,18 +4017,26 @@ impl Connection {
 
     /// Longest payload this side may send now: the effective octets, and as
     /// many as fit the effective time on the transmit PHY with the MIC, and
-    /// while a PHY procedure may move the transmissions to a slower PHY
-    /// ([`Self::phy_ahead`]), LE 1M from LE 2M or LE Coded, also its
-    /// effective time there, so that a PDU still unacknowledged at the
-    /// instant fits it (Core, Vol 6, Part B, 4.5.10). Zephyr restricts the
-    /// time the same way, to that of "the probable PHY with longest Tx time"
-    /// (`pu_select_phy_timing_restrict` in `ull_llcp_phy.c`).
+    /// while a PHY procedure may move the transmissions to a PHY that takes
+    /// fewer ([`Self::phys_ahead`]), also as many as fit the effective time
+    /// on each of those, so that a PDU still unacknowledged at the instant
+    /// fits the PHY the update names (Core, Vol 6, Part B, 4.5.10). Zephyr
+    /// restricts the time the same way, to that of "the probable PHY with
+    /// longest Tx time" (`pu_select_phy_timing_restrict` in
+    /// `ull_llcp_phy.c`).
     const fn tx_payload_max(&self) -> usize {
         let [octets, time, ..] = self.length.effective();
         let mic = self.encryption.phase.tx_on();
-        let now = payload_within(self.tx_phy, time, octets, mic);
-        match self.phy_ahead {
-            Some(phy) => {
+        let mut max = payload_within(self.tx_phy, time, octets, mic);
+        let mut bit = 1_u8;
+        while bit <= 4 {
+            if self.phys_ahead & bit != 0
+                && let Some(decoded) = Phy::from_bits(bit)
+            {
+                #[cfg(feature = "coded-phy")]
+                let phy = decoded.with_coding(self.coding);
+                #[cfg(not(feature = "coded-phy"))]
+                let phy = decoded;
                 // The effective time there: on LE Coded at least its least.
                 #[cfg(feature = "coded-phy")]
                 let ahead = self.length.tx_time(time_floor(phy));
@@ -4039,10 +4044,11 @@ impl Connection {
                 // their own.
                 #[cfg(not(feature = "coded-phy"))]
                 let ahead = time;
-                now.min(payload_within(phy, ahead, octets, mic))
-            },
-            None => now,
+                max = max.min(payload_within(phy, ahead, octets, mic));
+            }
+            bit <<= 1_u8;
         }
+        max
     }
 
     /// Takes an answer that was decided but did not go out, as its start
