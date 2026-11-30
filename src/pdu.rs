@@ -230,33 +230,36 @@ impl Peer {
 }
 
 /// An identity address: a [`Peer`] that is a public address, or a static
-/// random one (the two most significant bits set).
-///
-/// Its value is not limited (Core, Vol 4, Part E, 7.8.38; Zephyr's
-/// `ll_rl_add` in `ull_filter.c` checks none): `TrouBLE` lists the zero
-/// public address with only the local identity resolving key, so that the
-/// link layer makes resolvable private addresses before any bond exists.
+/// random one (the two most significant bits set), and not zero.
 ///
 /// A bond keeps only such an address: a resolvable or non-resolvable private
-/// address changes, so a bond with it would not find the central again.
+/// address changes, so a bond with it would not find the central again, and
+/// the zero address is what erased flash or a missing identity reads as.
 #[derive(Clone, Copy, Eq)]
 #[derive_const(PartialEq)]
 pub struct IdentityAddress(Peer);
 
 impl IdentityAddress {
-    /// `peer` as an identity address, or `None` if it is random but not
-    /// static.
+    /// `peer` as an identity address, or `None` if it is zero, or random
+    /// but not static.
     #[inline]
     #[must_use = "the address is only checked"]
     pub const fn new(peer: Peer) -> Option<Self> {
-        let [.., top] = peer.address;
-        if peer.random && top & STATIC_RANDOM != STATIC_RANDOM { None } else { Some(Self(peer)) }
+        if peer.address == [0; ADDRESS_LEN] || !identity_kind(peer) { None } else { Some(Self(peer)) }
     }
 
     /// The address with its type.
     #[inline]
     #[must_use = "the address is only read"]
     pub const fn peer(self) -> Peer { self.0 }
+
+    /// `peer`, which a test gives as an identity address; it panics if it is
+    /// none.
+    #[cfg(test)]
+    pub(crate) const fn valid(peer: Peer) -> Self {
+        assert!(Self::new(peer).is_some(), "not an identity address");
+        Self(peer)
+    }
 }
 
 /// An advertising channel PDU as the radio sends it: header, then payload,
@@ -593,6 +596,13 @@ impl ParamCheck {
     }
 }
 
+/// Whether `peer` is of an identity address's kind: public, or static
+/// random (the two most significant bits set), whatever its value.
+pub(crate) const fn identity_kind(peer: Peer) -> bool {
+    let [.., top] = peer.address;
+    !peer.random || top & STATIC_RANDOM == STATIC_RANDOM
+}
+
 /// A received data channel map with its reserved bits, 37 to 39, cleared:
 /// what a `CONNECT_IND`, `AUX_CONNECT_REQ` or `LL_CHANNEL_MAP_IND` names
 /// and the link stores, so that only the 37 data channels count.
@@ -810,6 +820,23 @@ mod tests {
     /// Our address in the extended advertising tests: random.
     #[cfg(feature = "extended-advertising")]
     const OWN: Peer = Peer::new([1, 2, 3, 4, 5, 6], true);
+
+    /// An identity address is public or static random, and not zero: the
+    /// zero address is no device's identity, whatever its type.
+    #[test]
+    fn an_identity_address_is_public_or_static_random_and_not_zero() {
+        assert!(IdentityAddress::new(Peer::new([1, 2, 3, 4, 5, 6], false)).is_some());
+        assert!(IdentityAddress::new(Peer::new([1, 2, 3, 4, 5, 0xC6], true)).is_some());
+        assert_eq!(IdentityAddress::valid(Peer::new([7; 6], false)).peer(), Peer::new([7; 6], false));
+        // Resolvable and non-resolvable private addresses.
+        assert!(IdentityAddress::new(Peer::new([1, 2, 3, 4, 5, 0x46], true)).is_none());
+        assert!(IdentityAddress::new(Peer::new([1, 2, 3, 4, 5, 0x06], true)).is_none());
+        assert!(IdentityAddress::new(Peer::new([0; 6], false)).is_none());
+        assert!(IdentityAddress::new(Peer::new([0; 6], true)).is_none());
+        // Of an identity's kind, the zero address too.
+        assert!(identity_kind(Peer::new([0; 6], false)));
+        assert!(!identity_kind(Peer::new([1, 2, 3, 4, 5, 0x46], true)));
+    }
 
     #[test]
     fn invalid_channel_maps_are_rejected() {

@@ -29,7 +29,7 @@ use crate::{
         LENGTH_MAX,
         ParamRange,
     },
-    pdu::{IdentityAddress, Peer},
+    pdu::{self, Peer},
     rng,
 };
 
@@ -654,10 +654,19 @@ impl<const PDU: usize> Hci<'_, PDU> {
                 ]))
             },
             LE_ADD_RESOLVING_LIST => {
-                let identity = IdentityAddress::new(params.peer()?).ok_or(INVALID_PARAMETERS)?;
+                // An identity address's kind, public or static random, whose
+                // value is not limited (Core, Vol 4, Part E, 7.8.38; Zephyr's
+                // `ll_rl_add` in `ull_filter.c` checks none): `TrouBLE` lists
+                // the zero public address with only the local identity
+                // resolving key, so that the link layer makes resolvable
+                // private addresses before any bond exists.
+                let peer = params.peer()?;
+                if !pdu::identity_kind(peer) {
+                    return Err(INVALID_PARAMETERS);
+                }
                 let mut peer_irk = params.array::<16>()?;
                 let mut local_irk = params.array::<16>()?;
-                let result = self.link.add_peer(identity.peer(), peer_irk, local_irk);
+                let result = self.link.add_peer(peer, peer_irk, local_irk);
                 crypto::wipe(&mut peer_irk);
                 crypto::wipe(&mut local_irk);
                 Ok(done(opcode, status_of(result)))
