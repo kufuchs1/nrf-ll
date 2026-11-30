@@ -203,7 +203,9 @@ The link layer's security does not depend on the host, and the transport keeps i
 - **Privacy.** Resolvable private addresses from the identity resolving key in the resolving list, renewed at the
   timeout the host sets, also while advertising runs, together with the target of directed advertising; the central's
   resolvable private address is resolved for the filter accept list, directed advertising and the connection complete
-  event. The local key is that of the peer the advertising parameters name, and without one the identity address goes
+  event. Directed advertising from a private address targets a resolvable private address made with the peer's key,
+  also without address resolution, as in Zephyr, and a central that answers from that target counts as the peer; its
+  other private addresses need address resolution. The local key is that of the peer the advertising parameters name, and without one the identity address goes
   on air. Where they name no listed peer, as TrouBLE's zero address does, undirected advertising takes the first local
   key in the list rather than the identity address, a deliberate deviation for hosts that give every peer the same
   key. Advertising whose local key the host removes moves to the identity address. A peer added again with the same
@@ -349,6 +351,8 @@ a `Connection` 1544 and the link layer task's future 2384 on thumbv6m ([`src/chi
   can be owed, so a run of updates from the central no longer ends the link with Hardware Failure (0x03).
 - A read that frees a place in the full queue towards the host wakes the link layer, which counts the room again
   before its next event, instead of leaving the central's data of that event unacknowledged.
+- Private directed advertising accepts a connection request from the target on air also without address resolution,
+  as Zephyr does, instead of refusing every central that does not answer from its identity.
 
 ## Bring-up
 

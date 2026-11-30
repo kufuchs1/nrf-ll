@@ -123,8 +123,8 @@ fn a_directed_connection_request_from_another_private_address_of_the_key_is_acce
     assert!(parse(&connect_ind(initiator, CENTRAL), settings.own).is_none());
     // The resolved identity is what the link reports.
     assert_eq!(settings.resolve_with(initiator, resolves), Some(CENTRAL));
-    // Without address resolution only the identity counts, and in network
-    // privacy mode not even it.
+    // Without address resolution only the identity and the target on air
+    // count, and in network privacy mode not even the identity.
     let mut unresolved = directed();
     unresolved.resolution_enabled = false;
     assert!(!accepts(&unresolved, initiator));
@@ -134,6 +134,35 @@ fn a_directed_connection_request_from_another_private_address_of_the_key_is_acce
     assert!(network.resolving.set_mode(CENTRAL, false));
     assert!(!accepts(&network, CENTRAL));
     assert!(accepts(&network, initiator));
+}
+
+/// Private directed advertising targets a resolvable private address of the
+/// peer's key also without address resolution, as Zephyr's does, and a
+/// central that answers from that target is accepted then, as by Zephyr,
+/// while another private address of the key is not: it would need the
+/// resolution that is off. The link reports the target as it came, which
+/// nothing resolves.
+#[cfg(feature = "directed-advertising")]
+#[test]
+fn without_address_resolution_a_directed_connection_from_the_target_is_accepted() {
+    let target = rpa(SAMPLE_IRK, SAMPLE_PRAND);
+    let mut settings = directed();
+    settings.resolution_enabled = false;
+    settings.set_target(target);
+    assert!(accepts(&settings, target));
+    assert!(accepts(&settings, CENTRAL));
+    assert!(!accepts(&settings, rpa(SAMPLE_IRK, [0x12, 0x34, 0x56])));
+    assert!(!accepts(&settings, rpa([0x77; 16], SAMPLE_PRAND)));
+    assert_eq!(settings.resolve_with(target, resolves), None);
+    // In network privacy mode the target still counts, the identity not.
+    let mut network = directed();
+    assert!(network.resolving.set_mode(CENTRAL, false));
+    network.set_target(target);
+    assert!(accepts(&network, target));
+    assert!(!accepts(&network, CENTRAL));
+    // Undirected advertising has no target.
+    settings.kind = Kind::ConnectableUndirected;
+    assert!(!accepts(&settings, target));
 }
 
 #[test]

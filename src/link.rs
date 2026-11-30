@@ -1711,9 +1711,13 @@ impl<'shared> Link<'shared> {
     /// to a peer whose identity resolving key the resolving list holds
     /// targets a new resolvable private address made with that key (Core,
     /// Vol 6, Part B, 6.2.2), which only a central that resolves addresses
-    /// in its controller recognizes; a connection request is still checked
-    /// against the peer's identity, and its own private addresses resolve to
-    /// it. The target is made here, and renewed while the advertising runs
+    /// in its controller recognizes, also without address resolution
+    /// ([`Self::set_address_resolution`]), as in Zephyr. A connection request
+    /// is accepted from the peer's identity or from that target, and with
+    /// address resolution also from the peer's other private addresses,
+    /// which resolve to its identity; one from the target is reported with
+    /// that address unless address resolution resolves it. The target is
+    /// made here, and renewed while the advertising runs
     /// together with our own private address when the private address
     /// timeout expires, or at that timeout while our address on air is the
     /// identity (Core, Vol 6, Part B, 6.1).
