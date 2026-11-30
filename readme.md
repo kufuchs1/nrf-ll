@@ -186,8 +186,9 @@ host side.
   accept list; or, with `extended-advertising`, an `ADV_EXT_IND` per primary channel pointing to one `AUX_ADV_IND` with
   up to 245 octets (242 on the nRF51) on LE 1M or LE 2M, and `AUX_CONNECT_REQ` answered within the interframe space.
 - **Connections** as peripheral, with channel selection algorithm 1 or 2. Every LL control procedure a central starts
-  is answered; the link layer starts the feature exchange, the PHY update to LE 2M and, on request, the connection
-  parameters request, data length, version exchange and LE ping. A link whose central sends nothing in its first six
+  is answered; the link layer starts the feature exchange, the PHY update to LE 2M (unless the central's features
+  name neither LE 2M nor LE Coded) and, on request, the connection parameters request, data length, version exchange
+  and LE ping. A link whose central sends nothing in its first six
   intervals ends with 0x3E; the supervision timeout runs from the central's first packet.
 - **The answer within 150 µs:** two transmit slots hold the PDU on the air and the next one, copied and, on an
   encrypted link, sealed before the event. The answer only decides, switches the slot and patches the header flags,

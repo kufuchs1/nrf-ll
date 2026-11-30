@@ -101,7 +101,7 @@ const PROCEDURE_TIMEOUT_US: Micros = Micros(40_000_000);
 /// selection algorithm 2 (bit 14) and LE power control (bits 33 and 34).
 pub const FEATURES: [u8; 8] = [
     0x1F | if cfg!(feature = "data-length") { FEATURE_DATA_LENGTH } else { 0 },
-    if chip::PHY_2M { 0x41 } else { 0x40 }
+    if chip::PHY_2M { 0x40 | FEATURE_2M } else { 0x40 }
         | if cfg!(feature = "coded-phy") { FEATURE_CODED } else { 0 }
         | if cfg!(feature = "extended-advertising") { FEATURE_EXTENDED_ADVERTISING } else { 0 },
     0,
@@ -116,6 +116,8 @@ pub const FEATURES: [u8; 8] = [
 const FEATURES_VALID: u64 = 0xEF_F787_CF2F;
 /// Feature bit in the first octet: LE data packet length extension.
 const FEATURE_DATA_LENGTH: u8 = 0x20;
+/// Feature bit in the second octet: the LE 2M PHY (bit 8).
+const FEATURE_2M: u8 = 0x01;
 /// Feature bit in the second octet: the LE Coded PHY (bit 11).
 const FEATURE_CODED: u8 = 0x08;
 /// Feature bit in the second octet: LE extended advertising (bit 12).
@@ -916,14 +918,13 @@ pub struct Connection {
     pending:                Ring<Pending, RX_SLOTS>,
     /// PHY both ways.
     phy:                    Phy,
-    /// LE Coded with this side's coding while the running PHY procedure may
-    /// move this side's transmissions to it at its instant: from our
-    /// `LL_PHY_REQ` or `LL_PHY_RSP` that offers it, or the central's
-    /// `LL_PHY_UPDATE_IND` that names it, until the instant or the
-    /// procedure's end. The PDUs prepared meanwhile fit its effective time as
-    /// well ([`Self::tx_payload_max`]), as one unacknowledged at the instant
-    /// goes out again on it.
-    #[cfg(feature = "coded-phy")]
+    /// The slowest PHY the running PHY procedure may move this side's
+    /// transmissions to at its instant, LE 1M from LE 2M, or LE Coded with
+    /// this side's coding: from our `LL_PHY_REQ` or `LL_PHY_RSP` that offers
+    /// it, or the central's `LL_PHY_UPDATE_IND` that names it, until the
+    /// instant or the procedure's end. The PDUs prepared meanwhile fit its
+    /// effective time as well ([`Self::tx_payload_max`]), as one
+    /// unacknowledged at the instant goes out again on it.
     phy_ahead:              Option<Phy> = None,
     /// The PHY update this side asks for.
     phy_request:            Request = Request::NotStarted,
@@ -1177,6 +1178,8 @@ impl Connection {
             self.follow_phys(phy);
             self.phy = phy;
             self.tx_phy = self.next_tx_phy;
+            // The procedure's hold on the PDUs' length ends with it.
+            self.phy_ahead = None;
             shared.set_phys(self.phy.hci(), self.tx_phy.hci());
             self.host_phy = None;
             shared.complete_query(QUERY_PHY);
@@ -1953,14 +1956,24 @@ impl Connection {
     }
 
     /// Notes the PHYs of the bit field `phys` the running PHY procedure may
-    /// move this side's transmissions to: LE Coded with this side's coding
-    /// if bit 2 is among them and this side does not send on it yet, which
-    /// [`Self::tx_payload_max`] then fits the PDUs to as well; none
-    /// otherwise.
-    #[cfg(feature = "coded-phy")]
+    /// move this side's transmissions to, by the slowest of them that is
+    /// slower than the one this side sends on, which
+    /// [`Self::tx_payload_max`] then fits the PDUs to as well: LE Coded with
+    /// this side's coding if bit 2 is among them and this side does not send
+    /// on it yet, else LE 1M if bit 0 is among them and this side sends on
+    /// LE 2M; none otherwise. Zephyr's `pu_select_phy_timing_restrict`
+    /// (`ull_llcp_phy.c`) likewise maps LE 1M and LE 2M to LE 1M, and any
+    /// with LE Coded to LE Coded.
     const fn expect_tx_phys(&mut self, phys: u8) {
-        let coded = Phy::coded(self.coding);
-        self.phy_ahead = if phys & coded.bit() != 0 && !self.tx_phy.is_coded() { Some(coded) } else { None };
+        #[cfg(feature = "coded-phy")]
+        {
+            let coded = Phy::coded(self.coding);
+            if phys & coded.bit() != 0 && !self.tx_phy.is_coded() {
+                self.phy_ahead = Some(coded);
+                return;
+            }
+        }
+        self.phy_ahead = if phys & Phy::M1.bit() != 0 && matches!(self.tx_phy, Phy::M2) { Some(Phy::M1) } else { None };
     }
 
     /// Access address time expected at the current event from the last
@@ -2057,11 +2070,9 @@ impl Connection {
 
     /// Takes the PHYs of an update at its instant, receiving on `receive`
     /// from now on and sending on [`Self::next_tx_phy`]: sets the least
-    /// effective time of each direction for its PHY, and ends the
-    /// procedure's hold on the PDUs' length ([`Self::phy_ahead`]).
+    /// effective time of each direction for its PHY.
     #[cfg(feature = "coded-phy")]
     const fn follow_phys(&mut self, receive: Phy) {
-        self.phy_ahead = None;
         self.length.time_floor = [time_floor(self.next_tx_phy), time_floor(receive)];
     }
 
@@ -2299,8 +2310,7 @@ impl Connection {
             self.phy_request = Request::Requested(self.last_valid.after(PROCEDURE_TIMEOUT_US));
             self.phy_started_by = Side::Central;
             let [tx, rx] = self.preferred_phys;
-            // The central may send to us on LE Coded if both name it.
-            #[cfg(feature = "coded-phy")]
+            // The central may move our transmissions to a PHY both name.
             self.expect_tx_phys(tx & field::<2>(params, 0).map_or(0, |[_, central_rx]| central_rx));
             self.enqueue(Llid::Control, &[OP_PHY_RSP, tx, rx]);
             return;
@@ -2308,7 +2318,6 @@ impl Connection {
         let Some([to_peripheral, to_central, instant0, instant1]) = field::<4>(params, 0) else { return };
         self.phy_request = Request::Done;
         // Only the PHY of the update counts from here on.
-        #[cfg(feature = "coded-phy")]
         self.expect_tx_phys(to_central);
         if to_peripheral == 0 && to_central == 0 {
             if self.host_phy.is_some() {
@@ -2377,7 +2386,13 @@ impl Connection {
         let allowed = LEVELS_DBM.get(..=top).unwrap_or(&LEVELS_DBM);
         let highest = tx_power(top);
         let requested_level = allowed.iter().copied().find(|&level| i32::from(level) >= requested).unwrap_or(highest);
-        for_phy_mut(&mut self.power, request_phy).move_to(i32::from(requested_level));
+        // Delta 0 asks for no change (Core, Vol 6, Part B, 5.1.17): the
+        // answer reports the level in use and leaves the own control, and any
+        // earlier floor, as they are, so that a central reading the power now
+        // and then does not hold off its steps down.
+        if delta != 0 {
+            for_phy_mut(&mut self.power, request_phy).move_to(i32::from(requested_level));
+        }
         // The value of LE 1M and LE 2M is their bit as well.
         #[cfg(not(feature = "coded-phy"))]
         let reporting = phy;
@@ -2421,7 +2436,6 @@ impl Connection {
                 if matches!(self.phy_started_by, Side::Peripheral) {
                     self.phy_request = Request::Done;
                     // No PHY is ahead once our request ended.
-                    #[cfg(feature = "coded-phy")]
                     self.expect_tx_phys(0);
                 }
                 if self.host_phy.is_some() {
@@ -2553,7 +2567,13 @@ impl Connection {
             #[cfg(not(feature = "coded-phy"))]
             length: DataLength::new(LENGTH_DEFAULT),
             #[cfg(feature = "coded-phy")]
-            length: DataLength { time_floor: [time_floor(setup.phy); 2], ..DataLength::new(LENGTH_DEFAULT) },
+            length: {
+                let mut length =
+                    DataLength { time_floor: [time_floor(setup.phy); 2], ..DataLength::new(LENGTH_DEFAULT) };
+                // The initial effective times of the PHY are no change.
+                length.reported = length.effective();
+                length
+            },
             notifications: [None; 3],
             anchor: ended,
             announced_power: [DEFAULT_LEVEL; POWER_PHYS],
@@ -3386,9 +3406,13 @@ impl Connection {
         #[cfg(feature = "coded-phy")]
         let floor = self.length.time_floor;
         self.length = DataLength::new(length);
+        // On LE Coded the initial effective times are 2704 us (Core, Vol 6,
+        // Part B, 4.5.10): no change to report, as Zephyr's `ull_dle_init`
+        // discards whether its first `ull_dle_update_eff` changed anything.
         #[cfg(feature = "coded-phy")]
         {
             self.length.time_floor = floor;
+            self.length.reported = self.length.effective();
         }
     }
 
@@ -3548,6 +3572,12 @@ impl Connection {
         }
         let deadline = now.after(PROCEDURE_TIMEOUT_US);
         let encrypted = self.encryption.phase.tx_on();
+        // Unknown features count as supported, as in Zephyr; known ones
+        // without LE 2M or LE Coded, of those this side has, rule out the
+        // PHY update procedure (Zephyr's `features_used`).
+        let central_phys = self
+            .central_features
+            .is_none_or(|[_, second, ..]| second & FEATURES[1] & (FEATURE_2M | FEATURE_CODED) != 0);
         if (encrypted || self.host_queries & 1 != 0)
             && self.features_request == Request::NotStarted
             && self.central_features.is_none()
@@ -3556,16 +3586,22 @@ impl Connection {
             request[1..].copy_from_slice(&FEATURES);
             self.enqueue(Llid::Control, &request);
             self.features_request = Request::Requested(deadline);
-        } else if (self.host_phy.is_some() || (chip::PHY_2M && encrypted && self.phy == Phy::M1))
+        } else if (self.host_phy.is_some() || (chip::PHY_2M && encrypted && self.phy == Phy::M1 && central_phys))
             && self.phy_request == Request::NotStarted
         {
-            if chip::PHY_2M {
+            if chip::PHY_2M && central_phys {
                 let [tx, rx] = self.preferred_phys;
-                #[cfg(feature = "coded-phy")]
                 self.expect_tx_phys(tx);
                 self.enqueue(Llid::Control, &[OP_PHY_REQ, tx, rx]);
                 self.phy_request = Request::Requested(deadline);
                 self.phy_started_by = Side::Peripheral;
+            } else if chip::PHY_2M {
+                // The central has neither LE 2M nor LE Coded, so it does not
+                // support the PHY update procedure (Core, Vol 6, Part B,
+                // 4.6): the host's request fails at once, as in Zephyr's
+                // `ll_phy_req_send` (`ull_conn.c`).
+                self.phy_request = Request::Done;
+                self.phy_status = Some(ERROR_UNSUPPORTED_FEATURE);
             } else {
                 // With LE 1M alone there is no PHY update procedure: the
                 // host's request completes at once, on LE 1M.
@@ -3704,32 +3740,28 @@ impl Connection {
     }
 
     /// Longest payload this side may send now: the effective octets, and as
-    /// many as fit the effective time on the transmit PHY with the MIC.
-    #[cfg(not(feature = "coded-phy"))]
-    const fn tx_payload_max(&self) -> usize {
-        let [octets, time, ..] = self.length.effective();
-        let per_byte = 8_u32.checked_div(u32::from(self.tx_phy.hci())).unwrap_or(8);
-        let mic = if self.encryption.phase.tx_on() { MIC_LEN } else { 0 };
-        // Preamble and access address, header and CRC.
-        let overhead = self.tx_phy.address_offset_us().checked_div(per_byte).unwrap_or(0).saturating_add(5);
-        let by_time = u32::from(time).checked_div(per_byte).unwrap_or(0).saturating_sub(overhead);
-        by_time.saturating_cast::<usize>().saturating_sub(mic).min(usize::from(octets)).min(ACL_MAX)
-    }
-
-    /// Longest payload this side may send now: the effective octets, and as
     /// many as fit the effective time on the transmit PHY with the MIC, and
-    /// while a PHY procedure may move the transmissions to LE Coded
-    /// ([`Self::phy_ahead`]) also its effective time there, so that a PDU
-    /// still unacknowledged at the instant fits it. Zephyr restricts the
+    /// while a PHY procedure may move the transmissions to a slower PHY
+    /// ([`Self::phy_ahead`]), LE 1M from LE 2M or LE Coded, also its
+    /// effective time there, so that a PDU still unacknowledged at the
+    /// instant fits it (Core, Vol 6, Part B, 4.5.10). Zephyr restricts the
     /// time the same way, to that of "the probable PHY with longest Tx time"
     /// (`pu_select_phy_timing_restrict` in `ull_llcp_phy.c`).
-    #[cfg(feature = "coded-phy")]
     const fn tx_payload_max(&self) -> usize {
         let [octets, time, ..] = self.length.effective();
         let mic = self.encryption.phase.tx_on();
         let now = payload_within(self.tx_phy, time, octets, mic);
         match self.phy_ahead {
-            Some(phy) => now.min(payload_within(phy, self.length.tx_time(time_floor(phy)), octets, mic)),
+            Some(phy) => {
+                // The effective time there: on LE Coded at least its least.
+                #[cfg(feature = "coded-phy")]
+                let ahead = self.length.tx_time(time_floor(phy));
+                // The same on LE 1M as on LE 2M, which set no least of
+                // their own.
+                #[cfg(not(feature = "coded-phy"))]
+                let ahead = time;
+                now.min(payload_within(phy, ahead, octets, mic))
+            },
             None => now,
         }
     }
@@ -3949,9 +3981,9 @@ const fn for_phy_mut<Value>(values: &mut [Value; POWER_PHYS], phy: Phy) -> &mut 
 
 /// Longest payload of a data PDU on `phy` within `time` microseconds on the
 /// air, with a MIC if `sealed`, at most `octets` and [`ACL_MAX`].
-#[cfg(feature = "coded-phy")]
 const fn payload_within(phy: Phy, time: u16, octets: u16, sealed: bool) -> usize {
     let mic = if sealed { MIC_LEN } else { 0 };
+    #[cfg(feature = "coded-phy")]
     if phy.is_coded() {
         let pdu: usize = phy.pdu_octets_within(time.into()).saturating_cast();
         return pdu

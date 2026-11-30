@@ -200,10 +200,12 @@ fn phy_requests_are_validated_and_one_runs_at_a_time() {
         assert_eq!(shared.take_phy_request(), Some([4, 2]));
         shared.complete_query(QUERY_PHY);
     } else {
-        assert_eq!(link.set_phy(epoch, Some(4), Some(2)), Err(Error::Invalid));
+        assert_eq!(link.set_phy(epoch, Some(4), Some(2)), Err(Error::Unsupported));
     }
     assert_eq!(link.set_phy(epoch, Some(0), None), Err(Error::Invalid));
-    assert_eq!(link.set_phy(epoch, Some(8), None), Err(Error::Invalid));
+    // Reserved bits name no PHY this build has (Core, Vol 4, Part E, 7.8.49).
+    assert_eq!(link.set_phy(epoch, Some(8), None), Err(Error::Unsupported));
+    assert_eq!(link.set_default_phy(Some(1), Some(9)), Err(Error::Unsupported));
     assert_eq!(link.set_default_phy(None, None), Ok(()));
     // No preference names every PHY the build has.
     assert_eq!(shared.preferred_phys(), if cfg!(feature = "coded-phy") { [7, 7] } else { [3, 3] });
@@ -265,8 +267,8 @@ fn without_2m_phy_requests_naming_2m_or_coded_are_unsupported() {
     }
     assert_eq!(link.set_default_phy(None, Some(2)), Err(Error::Unsupported));
     assert_eq!(shared.preferred_phys(), preferred);
-    // Reserved bits stay invalid.
-    assert_eq!(link.set_phy(epoch, Some(8), Some(1)), Err(Error::Invalid));
+    // Reserved bits are unsupported too.
+    assert_eq!(link.set_phy(epoch, Some(8), Some(1)), Err(Error::Unsupported));
     assert_eq!(shared.take_phy_request(), None);
     // LE 1M alone, or no preference, is taken.
     assert_eq!(link.set_phy(epoch, Some(1), Some(1)), Ok(()));

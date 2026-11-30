@@ -134,13 +134,16 @@ pub const ACL_MAX: usize = if cfg!(feature = "data-length") { 251 } else { 27 };
 const ALL_PHYS: u8 = if cfg!(feature = "coded-phy") { 0b111 } else { 0b11 };
 /// Default data length: payload octets and time in microseconds.
 pub const LENGTH_DEFAULT: [u16; 2] = [27, 328];
-/// Largest data length this side supports: payload octets and time. The
-/// time is that of 251 octets with a MIC on LE 1M, 2120 us, and with the
-/// feature `coded-phy` on LE Coded with S=8, 17040 us.
+/// Largest data length this side supports: payload octets and time.
+///
+/// The time is that of the octets with a MIC on LE 1M, 2120 us for 251
+/// octets and 328 us for 27, and with the feature `coded-phy` on LE Coded
+/// with S=8, 17040 us and 2704 us, as Zephyr's `ll_length_max_get` reports
+/// (`ull_conn.c`). It is what `LL_LENGTH_REQ` and `LL_LENGTH_RSP` announce.
 pub const LENGTH_MAX: [u16; 2] = if cfg!(feature = "data-length") {
     [251, if cfg!(feature = "coded-phy") { 17_040 } else { 2120 }]
 } else {
-    LENGTH_DEFAULT
+    [27, if cfg!(feature = "coded-phy") { 2704 } else { 328 }]
 };
 /// Fragments from the host the link layer queues for the air.
 pub const ACL_OUT_BUFFERS: usize = if cfg!(feature = "data-length") { 2 } else { 4 };
@@ -2076,8 +2079,9 @@ impl<'shared> Link<'shared> {
     )]
     /// # Errors
     ///
-    /// [`Error::Invalid`] for other bits, [`Error::Unsupported`] for LE 2M
-    /// or LE Coded on the nRF51.
+    /// [`Error::Invalid`] for no PHY, [`Error::Unsupported`] for a PHY this
+    /// build lacks (reserved bits, LE Coded without `coded-phy`, LE 2M and LE
+    /// Coded on the nRF51).
     #[inline]
     pub fn set_default_phy(&self, tx: Option<u8>, rx: Option<u8>) -> Result<(), Error> {
         let preferences = phy_preferences(tx, rx)?;
@@ -2333,12 +2337,15 @@ const fn data_length(octets: u16, time: u16) -> Result<[u16; 2], Error> {
 /// LE 2M, with the feature `coded-phy` bit 2 for LE Coded, all of them
 /// without a preference.
 fn phy_preferences(tx: Option<u8>, rx: Option<u8>) -> Result<[u8; 2], Error> {
+    let supported = if chip::PHY_2M { ALL_PHYS } else { 0b1 };
     let check = |phys: Option<u8>| match phys {
         None => Ok(ALL_PHYS),
-        Some(bits) if bits & !0b111 != 0 || bits == 0 => Err(Error::Invalid),
-        // LE 2M and LE Coded are missing on the nRF51.
-        Some(bits) if !chip::PHY_2M && bits & 0b110 != 0 => Err(Error::Unsupported),
-        Some(bits) if bits & 0b100 != 0 && !cfg!(feature = "coded-phy") => Err(Error::Invalid),
+        Some(0) => Err(Error::Invalid),
+        // A PHY this build lacks, reserved bits included, is unsupported
+        // (Core, Vol 4, Part E, 7.8.48 and 7.8.49), as in Zephyr's
+        // `le_set_phy` (`hci.c`): LE Coded without the feature `coded-phy`,
+        // LE 2M and LE Coded on the nRF51.
+        Some(bits) if bits & !supported != 0 => Err(Error::Unsupported),
         Some(bits) => Ok(bits),
     };
     Ok([check(tx)?, check(rx)?])
