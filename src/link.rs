@@ -1233,6 +1233,14 @@ impl Shared {
         })
     }
 
+    /// Caches `address` as the resolvable private address of `key` for good,
+    /// so that advertising with that key takes it without the ECB in host
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn cache_private_address_for_test(&self, address: Peer, key: [u8; 16]) {
+        self.state.lock(|state| state.private_address = Some((address, key, Instant::MAX)));
+    }
+
     /// Waits until the advertising settings change.
     pub(crate) async fn changed(&self) { self.changed.wait().await; }
 
@@ -1451,8 +1459,9 @@ impl Shared {
     /// (Core, Vol 6, Part B, 6.1). Advertising whose local key the host
     /// removed moves to the identity address, as without a key in the
     /// resolving list (Core, Vol 4, Part E, 7.8.5), rather than keep its last
-    /// private address for good. Call it before each advertising event,
-    /// outside radio events.
+    /// private address for good; without an identity address to move to it
+    /// keeps that address, rather than go out from the zero address. Call it
+    /// before each advertising event, outside radio events.
     pub(crate) fn refresh_private_address(&self) {
         self.refresh_private_address_with(Instant::now, made_private_address);
     }
@@ -1471,10 +1480,13 @@ impl Shared {
         let mut key = self.private_key();
         #[cfg(feature = "directed-advertising")]
         let identity = key.is_none();
-        let address = self.own_address_with(key, &now, &mut make);
+        let candidate = self.own_address_with(key, &now, &mut make);
         if let Some(octets) = key.as_mut() {
             crypto::wipe(octets);
         }
+        // Without a random address to fall back to, advertising keeps its
+        // last private address rather than go out from the zero address.
+        let address = if candidate.address == [0; 6] { self.state.lock(|state| state.adv.own) } else { candidate };
         // The target moves on with our address. While our address on air is
         // the identity, it moves on at the private address timeout, which
         // starts with the advertising's first pass here.
@@ -1929,8 +1941,8 @@ impl<'shared> Link<'shared> {
     /// longer than the type takes ([`Kind::data_max`]: 31 octets, or with
     /// extended advertising 245 and 239 when directed, 242 and 236 on the
     /// nRF51), scan response data longer than 31 octets or any with extended
-    /// advertising, or without an identity address, [`Error::Disallowed`]
-    /// while a connection exists.
+    /// advertising, or without an identity address where no local key makes
+    /// a private address, [`Error::Disallowed`] while a connection exists.
     #[inline]
     pub fn advertise(&self, params: &AdvParams, adv: &[u8], scan: &[u8]) -> Result<(), Error> {
         self.advertise_with(params, adv, scan, |key| OnAir {
@@ -1987,21 +1999,25 @@ impl<'shared> Link<'shared> {
         if !params.is_valid() || adv.len() > params.kind.data_max() || scan.len() > SCAN_DATA_MAX {
             return Err(Error::Invalid);
         }
-        let (address, connected) = self.shared.state.lock(|state| (state.adv.address, state.connected));
-        if address.address == [0; 6] {
+        let (mut key, address, connected) = self.shared.state.lock(|state| {
+            let key = params.private.then(|| state.adv.resolving.local_key(params.peer, params.kind.is_directed()));
+            (key.flatten(), state.adv.address, state.connected)
+        });
+        // The random address is needed only where no local key makes a
+        // private address (Core, Vol 4, Part E, 7.8.9 and 7.8.56), as in
+        // Zephyr's `ull_adv.c`, which checks it only where the fallback is
+        // used.
+        if key.is_none() && address.address == [0; 6] {
             return Err(Error::Invalid);
         }
         if connected {
+            if let Some(octets) = key.as_mut() {
+                crypto::wipe(octets);
+            }
             return Err(Error::Disallowed);
         }
-        // The key and the address come outside the critical section; the
-        // address is cached, so advertising keeps it until it expires.
-        let mut key = params
-            .private
-            .then(|| {
-                self.shared.state.lock(|state| state.adv.resolving.local_key(params.peer, params.kind.is_directed()))
-            })
-            .flatten();
+        // The private address comes outside the critical section; it is
+        // cached, so advertising keeps it until it expires.
         let addresses = on_air(key);
         if let Some(octets) = key.as_mut() {
             crypto::wipe(octets);
@@ -2543,7 +2559,7 @@ impl<'shared> Link<'shared> {
     /// Part E, 7.8.4 and 7.8.52). With [`AdvParams::private`] it is the
     /// address without a local key in the resolving list. The zero address,
     /// which a reset leaves, is none: [`Self::advertise`] is refused until
-    /// another is set.
+    /// another is set, unless [`AdvParams::private`] finds a local key.
     ///
     /// # Errors
     ///

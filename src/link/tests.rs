@@ -1032,6 +1032,27 @@ fn advertising_whose_local_key_the_host_removed_moves_to_the_identity_address() 
     }
 }
 
+#[test]
+fn advertising_whose_local_key_the_host_removed_keeps_its_address_without_an_identity() {
+    let shared = Shared::new();
+    let link = Link::new(&shared);
+    let peer = Peer::new([1; 6], false);
+    let private = Peer::new([1, 2, 3, 4, 5, 0x40], true);
+    assert_eq!(link.add_peer(peer, [0x11; 16], [0x22; 16]), Ok(()));
+    shared.cache_private_address_for_test(private, [0x22; 16]);
+    // A local key makes the address, so no identity address is needed.
+    let params = AdvParams::new(Kind::ConnectableUndirected).interval(0x0030).private(true);
+    assert_eq!(link.advertise(&params, &[], &[]), Ok(()));
+    assert_eq!(assert_some!(shared.advertising()).own, private);
+    assert_eq!(link.remove_peer(peer), Ok(()));
+    // Rather than the zero address, the last private address stays.
+    shared.refresh_private_address_with(|| Instant::from_ticks(0), |_| private);
+    assert_eq!(assert_some!(shared.advertising()).own, private);
+    // Without the key, advertising from no address is refused.
+    link.stop_advertising();
+    assert_eq!(link.advertise(&params, &[], &[]), Err(Error::Invalid));
+}
+
 #[cfg(feature = "directed-advertising")]
 #[test]
 fn the_target_of_directed_advertising_moves_on_with_our_private_address() {

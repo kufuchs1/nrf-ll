@@ -1410,3 +1410,72 @@ fn a_removed_advertising_set_takes_its_random_address_with_it() {
     assert_eq!(raw_status(&hci, 0x2036, &SET_PARAMS), Some(SUCCESS));
     assert_eq!(enable_set(&hci, 0, 0), Some(INVALID_PARAMETERS));
 }
+
+/// Own address type 0x02 or 0x03 with a local key in the resolving list
+/// needs no random address of the set: its PDUs carry the private address
+/// made with that key, also once a cleared set lost its address, and LE Set
+/// Random Address alone is enough; own address type 0x01, and 0x03 without
+/// a local key, still are refused with Invalid HCI Command Parameters
+/// (0x12) (Core, Vol 4, Part E, 7.8.56).
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn a_set_with_a_local_key_advertises_without_a_random_address_of_its_own() {
+    let shared = Shared::new();
+    let hci = with_set(&shared);
+    let device = LeSetRandomAddr::new(BdAddr::new([6, 5, 4, 3, 2, 0xC1]));
+    assert_eq!(status_of(&hci, &device), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &LeClearAdvSets::new()), Some(SUCCESS));
+    let params = |own: u8| {
+        let mut params = SET_PARAMS;
+        if let Some(octet) = params.get_mut(10) {
+            *octet = own;
+        }
+        params
+    };
+    // No local key yet: 0x03 falls back to the set's address, which it has
+    // not.
+    assert_eq!(raw_status(&hci, 0x2036, &params(3)), Some(SUCCESS));
+    assert_eq!(enable_set(&hci, 0, 0), Some(INVALID_PARAMETERS));
+    let local = [0x5A; 16];
+    let entry = LeAddDeviceToResolvingList::new(AddrKind::PUBLIC, BdAddr::new([0; 6]), [0; 16], local);
+    assert_eq!(status_of(&hci, &entry), Some(SUCCESS));
+    shared.cache_private_address_for_test(Peer::new(LOCAL_RPA, true), local);
+    for own in [2, 3] {
+        assert_eq!(raw_status(&hci, 0x2036, &params(own)), Some(SUCCESS));
+        assert_eq!(enable_set(&hci, 0, 0), Some(SUCCESS), "own address type {own}");
+        assert_eq!(assert_some!(shared.advertising()).own, Peer::new(LOCAL_RPA, true));
+        assert_eq!(status_of(&hci, &LeSetExtAdvEnable::new(false, &[])), Some(SUCCESS));
+    }
+    assert_eq!(raw_status(&hci, 0x2036, &params(1)), Some(SUCCESS));
+    assert_eq!(enable_set(&hci, 0, 0), Some(INVALID_PARAMETERS));
+}
+
+/// Own address type 0x03 with a local key in the resolving list needs no
+/// random address of the device; 0x01 does (Core, Vol 4, Part E, 7.8.9).
+#[cfg(not(feature = "extended-advertising"))]
+#[test]
+fn legacy_advertising_with_a_local_key_needs_no_random_address() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    let local = [0x5A; 16];
+    let entry = LeAddDeviceToResolvingList::new(AddrKind::PUBLIC, BdAddr::new([0; 6]), [0; 16], local);
+    assert_eq!(status_of(&hci, &entry), Some(SUCCESS));
+    shared.cache_private_address_for_test(Peer::new(LOCAL_RPA, true), local);
+    let params = |own: AddrKind| {
+        LeSetAdvParams::new(
+            Duration::from_u16(0x30),
+            Duration::from_u16(0x40),
+            AdvKind::AdvInd,
+            own,
+            AddrKind::PUBLIC,
+            BdAddr::new([0; 6]),
+            AdvChannelMap::ALL,
+            AdvFilterPolicy::Unfiltered,
+        )
+    };
+    assert_eq!(status_of(&hci, &params(AddrKind::RANDOM)), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &LeSetAdvEnable::new(true)), Some(INVALID_PARAMETERS));
+    assert_eq!(status_of(&hci, &params(AddrKind::RESOLVABLE_PRIVATE_OR_RANDOM)), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &LeSetAdvEnable::new(true)), Some(SUCCESS));
+    assert_eq!(assert_some!(shared.advertising()).own, Peer::new(LOCAL_RPA, true));
+}

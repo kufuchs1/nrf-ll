@@ -150,11 +150,13 @@ Behaviour worth knowing:
   E, 7.8.52). LE Set Random Address then sets only the device's random address, which scanning and initiating would
   use: it changes no advertising and succeeds also while the set advertises (7.8.4), as in Zephyr's controller. The
   set, being connectable, keeps its address while it advertises (Command Disallowed, 0x0C); a removed or cleared set
-  takes its address with it, and a set created again is refused with Invalid HCI Command Parameters (0x12) until it
-  has one (7.8.56). Legacy advertising goes out from the device's random address, which LE Set Random Address cannot
-  change while it runs. LE Enhanced Connection Complete names our resolvable private address only where the link
-  layer generated it, never the random address the host set, even where that is a resolvable private address of the
-  host's own (7.7.65.10), as Zephyr's controller does.
+  takes its address with it, and a set created again that would go out from it, with own address type 0x01 or with
+  0x03 where the resolving list has no local key, is refused with Invalid HCI Command Parameters (0x12) until it has
+  one (7.8.56); with a local key it advertises from the private address made with that key without one. Legacy
+  advertising goes out from the device's random address, which LE Set Random Address cannot change while it runs, and
+  likewise needs it only without a local key (7.8.9). LE Enhanced Connection Complete names our resolvable private
+  address only where the link layer generated it, never the random address the host set, even where that is a
+  resolvable private address of the host's own (7.7.65.10), as Zephyr's controller does.
 - **Flow control:** LE Read Buffer Size reports the link layer's queue towards the air (27 octets and 4 packets, or
   251 and 2 with `data-length`). A packet counts as completed once the central acknowledged it, so a host within its
   credits always finds room; a packet beyond them is dropped with Data Buffer Overflow, where the host unmasked it
@@ -274,7 +276,7 @@ The link layer's security does not depend on the host, and the transport keeps i
   without one the identity address goes on air. Where they name no listed peer, as TrouBLE's zero address does,
   undirected advertising takes the first local key in the list rather than the identity address, a deliberate deviation
   for hosts that give every peer the same key. Advertising whose local key the host removes moves to the identity
-  address. A peer added again with the same keys keeps its entry and privacy mode; with other keys, or with another
+  address, or keeps its last private address where it has no identity address to move to. A peer added again with the same keys keeps its entry and privacy mode; with other keys, or with another
   peer's identity resolving key, it is refused with Invalid HCI Command Parameters (0x12). Any public or static random
   identity is listed, the zero public address included, which TrouBLE lists with only the local key before any bond
   exists (Core, Vol 4, Part E, 7.8.38; as Zephyr). Removing a peer the list does not hold answers Unknown Connection
@@ -458,6 +460,9 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
   Advertising Enable asks for, instead of running until a connection or the host's stop.
 - `Link::update_advertising` changes only the data of advertising that runs: it never starts advertising that ended
   at its limits or at a connection, which `Link::advertise` would.
+- `Link::advertise` with `AdvParams::private` needs no identity address (`Link::set_identity`) where the resolving
+  list has a local key for it, as the specification and Zephyr's controller ask (Core, Vol 4, Part E, 7.8.9 and
+  7.8.56), and advertising that then loses its key keeps its last private address rather than go out from none.
 - `Info::local_generated` tells whether our address on the air is a resolvable private address the link layer made,
   rather than the random address the host set (`Link::set_identity`, now the address advertising goes out from: the
   device's for legacy advertising, the set's own for extended advertising).
