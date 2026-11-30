@@ -170,8 +170,9 @@ pub const TX_CHAIN_NS: u32 = 600;
 pub const SCRATCH_LEN: usize = 16_usize.strict_add(255);
 
 /// A radio fix by revision ([`radio_trim`]): from nrfx's revision code
-/// ([`REVISION`]), the register, the bits to clear and the bits to set.
-pub type RadioFix = fn(u32) -> (usize, u32, u32);
+/// ([`REVISION`]), the register, the bits to clear and the bits to set, or
+/// `None` where the revision needs none.
+pub type RadioFix = fn(u32) -> Option<(usize, u32, u32)>;
 
 /// Sets the CCM mode for a packet on `phy`, in the extended length mode.
 ///
@@ -276,16 +277,16 @@ pub fn log_identity() {
 
 /// Applies, after the radio was powered, the radio fix of the chip built for
 /// and its revision ([`variant::RADIO_FIX`]): on the nRF52832 the workaround
-/// for anomalies 102, 106 and 107 on revision 1 and the anomaly 182 enable
-/// bit on the later revisions, on the nRF52833 nothing. The radio loses it
-/// whenever it is powered down.
+/// for anomalies 102, 106 and 107 or the anomaly 182 enable bit, as nrfx's
+/// errata table chooses by the revision code, on the nRF52833 nothing. The
+/// radio loses it whenever it is powered down.
 #[inline]
 pub fn radio_trim() {
     let Some(fix) = variant::RADIO_FIX else { return };
     // SAFETY: a word-aligned FICR word, which nrfx reads for its errata
     // checks on every nRF52 chip.
     let revision = unsafe { read_volatile(with_exposed_provenance::<u32>(REVISION)) };
-    let (address, clear, set) = fix(revision);
+    let Some((address, clear, set)) = fix(revision) else { return };
     let register = with_exposed_provenance_mut::<u32>(address);
     // SAFETY: a word-aligned RADIO register, which Nordic documents for the
     // workaround of anomalies 102, 106 and 107 or the fix of anomaly 182.

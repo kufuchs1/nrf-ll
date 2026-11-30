@@ -395,8 +395,9 @@ Each is off by default:
 ## The chips
 
 **nRF52832.** The reference: it shares its code with the nRF52833 ([`src/chip/nrf52.rs`](src/chip/nrf52.rs)). Every
-revision is covered: revision 1 gets the workaround for anomalies 102, 106 and 107 that Zephyr's `hal_radio_reset`
-writes, the later revisions the anomaly 182 bit that enables their silicon fix
+revision is covered as nrfx's errata table (`nrf52_erratas.h`) has it, by the revision code at FICR `0x1000_0134`:
+code 0x03 needs nothing, codes 0x04 and 0x05 get the workaround for anomalies 102, 106 and 107 that Zephyr's
+`hal_radio_reset` writes, and 0x06, 0x07 and later codes the anomaly 182 bit that enables their silicon fix
 ([`src/chip/nrf52832.rs`](src/chip/nrf52832.rs)).
 
 **nRF52833.** Same code, with its own errata handling, turnaround timing from Zephyr's `radio_nrf52833.h`, a receiver
