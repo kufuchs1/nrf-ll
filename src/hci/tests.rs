@@ -872,6 +872,43 @@ fn a_command_longer_than_any_the_controller_takes_is_refused_under_its_opcode() 
     assert_eq!(read(&hci), None);
 }
 
+#[cfg(not(feature = "extended-advertising"))]
+#[test]
+fn an_unknown_command_longer_than_any_the_controller_takes_is_unknown() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    // LE Set Extended Advertising Data with 251 data octets, which a
+    // controller without extended advertising does not serve: cut to the
+    // largest packet it takes, it is still unknown, not malformed.
+    let mut packet = vec![0x37, 0x20, 0xFF, 0, 3, 1, 251];
+    packet.resize(258, 0xFF);
+    assert!(write(&hci, &Raw::<false>(packet)));
+    assert_eq!(event_head(&hci), Some((0x0E, [1, 0x37, 0x20, UNKNOWN_COMMAND])));
+    assert_eq!(read(&hci), None);
+}
+
+#[test]
+fn a_command_short_of_its_length_is_unknown_exactly_when_it_is_without_parameters() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    // The status of a response, Command Complete or Command Status.
+    let status = |params: Option<&[u8]>, opcode: u16| match *poll_once(hci.command(opcode, params))??.bytes() {
+        [0x0E, _, _, _, _, status, ..] | [0x0F, _, status, ..] => Some(status),
+        _ => None,
+    };
+    // Every opcode of the groups the controller knows and of the vendor's
+    // group, but Reset, which waits for the link, Host Number Of Completed
+    // Packets, which has no response, and LE Rand, which reads the RNG.
+    for opcode in (0x0400_u16..0x2400).chain(0xFC00..0xFC40) {
+        if matches!(opcode, 0x0C03 | 0x0C35 | 0x2018) {
+            continue;
+        }
+        let unknown = status(Some(&[]), opcode) == Some(UNKNOWN_COMMAND);
+        let expected = if unknown { UNKNOWN_COMMAND } else { INVALID_PARAMETERS };
+        assert_eq!(status(None, opcode), Some(expected), "opcode {opcode:#06X}");
+    }
+}
+
 #[test]
 fn a_command_has_the_parameters_its_length_octet_names() {
     let shared = Shared::new();

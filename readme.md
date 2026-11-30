@@ -175,10 +175,13 @@ Behaviour worth knowing:
   `extended-advertising` and advertise with `advertise_ext`.
 - **Malformed packets.** A command's parameters are the octets its length octet names, as an H4
   transport frames them (Core, Vol 4, Part E, 5.4.1): octets after them are ignored, and a command whose length octet
-  names more than its packet holds gets Invalid HCI Command Parameters (0x12) under its own opcode, not run, where
-  Zephyr's controller drops it without a response (`hci.c` `hci_cmd_handle`) and leaves the host waiting. A packet
-  longer than the largest the controller takes is cut to it, header first, so such a command is refused the same way
-  and such an ACL packet, whose length field then names more than it holds, is dropped. Every command with its
+  names more than its packet holds is not run but answered under its own opcode, where Zephyr's controller drops it
+  without a response (`hci.c` `hci_cmd_handle`) and leaves the host waiting: with Invalid HCI Command Parameters (0x12)
+  for a command the controller serves, with Unknown HCI Command (0x01) for any other, as an unserved command of any
+  length is answered. A packet longer than the largest the controller takes is cut to it, header first, so such a
+  command is answered the same way (every command it serves fits, so a cut one is mostly one it does not, such as LE
+  Set Extended Advertising Data without the feature `extended-advertising`), and such an ACL packet, whose length field
+  then names more than it holds, is dropped. Every command with its
   three header octets gets exactly one Command Complete or Command Status, Host Number Of Completed Packets none; a
   shorter one names no opcode to answer and is dropped, as in Zephyr.
 - **The lock** around the transport's state is Embassy's `PanicRawMutex`, which holds no interrupts off, so the

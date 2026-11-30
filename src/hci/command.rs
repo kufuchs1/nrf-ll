@@ -484,13 +484,16 @@ impl Hci<'_> {
     /// Runs the command `opcode` with `params` and returns its Command
     /// Complete or Command Status event; Host Number Of Completed Packets
     /// has none. A command whose length octet named more parameters than
-    /// its packet holds, `None` for `params`, is refused with Invalid HCI
-    /// Command Parameters and not run: the host still gets its response.
+    /// its packet holds, `None` for `params`, is not run: the host still
+    /// gets its response, Invalid HCI Command Parameters for a command the
+    /// controller serves and Unknown HCI Command for any other.
     pub(super) async fn command(&self, opcode: u16, params: Option<&[u8]>) -> Option<Packet> {
         if opcode == HOST_COMPLETED_PACKETS {
             return None;
         }
-        let Some(octets) = params else { return Some(failed(opcode, INVALID_PARAMETERS)) };
+        let Some(octets) = params else {
+            return Some(failed(opcode, if serves(opcode) { INVALID_PARAMETERS } else { UNKNOWN_COMMAND }));
+        };
         if opcode == RESET {
             self.link.reset().await;
             self.reset_state();
@@ -999,6 +1002,84 @@ fn range(params: &mut Params<'_>) -> Result<ParamRange, u8> {
     let range = ParamRange::new(params.u16()?, params.u16()?, params.u16()?, params.u16()?);
     let _event_length = (params.u16()?, params.u16()?);
     Ok(range)
+}
+
+/// Whether the controller serves the command `opcode`, as `run`
+/// dispatches it: an opcode it does not serve is Unknown HCI Command (Core,
+/// Vol 1, Part F, 2.1) however long its parameters are, as in Zephyr's
+/// `hci_cmd_handle` (`hci.c`). With extended advertising, the legacy
+/// advertising commands are served and refused with Command Disallowed.
+const fn serves(opcode: u16) -> bool {
+    #[cfg(feature = "extended-advertising")]
+    if matches!(
+        opcode,
+        LE_SET_SET_ADDRESS
+            | LE_SET_EXT_ADV_PARAMS
+            | LE_SET_EXT_ADV_DATA
+            | LE_SET_EXT_SCAN_DATA
+            | LE_SET_EXT_ADV_ENABLE
+            | LE_READ_MAX_ADV_LENGTH
+            | LE_READ_SETS
+            | LE_REMOVE_SET
+            | LE_CLEAR_SETS
+    ) {
+        return true;
+    }
+    matches!(
+        opcode,
+        DISCONNECT
+            | READ_REMOTE_VERSION
+            | SET_EVENT_MASK
+            | RESET
+            | SET_FLOW_CONTROL
+            | HOST_BUFFER_SIZE
+            | HOST_COMPLETED_PACKETS
+            | SET_EVENT_MASK_2
+            | READ_PAYLOAD_TIMEOUT
+            | WRITE_PAYLOAD_TIMEOUT
+            | READ_LOCAL_VERSION
+            | READ_LOCAL_COMMANDS
+            | READ_LOCAL_FEATURES
+            | READ_BD_ADDR
+            | READ_RSSI
+            | LE_SET_EVENT_MASK
+            | LE_READ_BUFFER_SIZE
+            | LE_READ_LOCAL_FEATURES
+            | LE_SET_RANDOM_ADDRESS
+            | LE_SET_ADV_PARAMS
+            | LE_READ_ADV_TX_POWER
+            | LE_SET_ADV_DATA
+            | LE_SET_SCAN_DATA
+            | LE_SET_ADV_ENABLE
+            | LE_READ_ACCEPT_LIST_SIZE
+            | LE_CLEAR_ACCEPT_LIST
+            | LE_ADD_ACCEPT_LIST
+            | LE_REMOVE_ACCEPT_LIST
+            | LE_CONNECTION_UPDATE
+            | LE_READ_REMOTE_FEATURES
+            | LE_ENCRYPT
+            | LE_RAND
+            | LE_LTK_REPLY
+            | LE_LTK_NEGATIVE_REPLY
+            | LE_READ_STATES
+            | LE_PARAMS_REPLY
+            | LE_PARAMS_NEGATIVE_REPLY
+            | LE_SET_DATA_LENGTH
+            | LE_READ_SUGGESTED_LENGTH
+            | LE_WRITE_SUGGESTED_LENGTH
+            | LE_ADD_RESOLVING_LIST
+            | LE_REMOVE_RESOLVING_LIST
+            | LE_CLEAR_RESOLVING_LIST
+            | LE_READ_RESOLVING_LIST_SIZE
+            | LE_SET_RESOLUTION
+            | LE_SET_RPA_TIMEOUT
+            | LE_READ_MAX_LENGTH
+            | LE_READ_PHY
+            | LE_SET_DEFAULT_PHY
+            | LE_SET_PHY
+            | LE_SET_PRIVACY_MODE
+            | LE_READ_BUFFER_SIZE_2
+    )
 }
 
 /// `adv` with the primary channels' PHY of the HCI value `primary`: LE 1M,
