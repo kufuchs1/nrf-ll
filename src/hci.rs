@@ -650,7 +650,7 @@ impl<'shared, const PDU: usize> Hci<'shared, PDU> {
             return self.advertising_timeout(masks);
         }
         #[cfg(feature = "extended-advertising")]
-        if let Event::AdvertisingLimit { events, limit } = received {
+        if let Event::AdvertisingLimit { events, limit, run: _ } = received {
             let status = match limit {
                 AdvLimit::Duration => ADVERTISING_TIMEOUT,
                 AdvLimit::Events => LIMIT_REACHED,
@@ -664,7 +664,7 @@ impl<'shared, const PDU: usize> Hci<'shared, PDU> {
                 match received {
                     Event::LtkRequest { ediv: _, rand: _ } => _ = self.link.ltk_reply(unknown.epoch, None),
                     #[cfg(feature = "extended-advertising")]
-                    Event::AdvertisingLimit { events: _, limit: _ } => {},
+                    Event::AdvertisingLimit { events: _, limit: _, run: _ } => {},
                     Event::ParamsRequested(_) => {
                         _ = self.link.reply_params(unknown.epoch, Err(UNSUPPORTED_REMOTE));
                     },
@@ -689,7 +689,7 @@ impl<'shared, const PDU: usize> Hci<'shared, PDU> {
         match received {
             Event::AdvertisingTimeout | Event::Connected(_) => None,
             #[cfg(feature = "extended-advertising")]
-            Event::AdvertisingLimit { events: _, limit: _ } => None,
+            Event::AdvertisingLimit { events: _, limit: _, run: _ } => None,
             Event::DataLength(lengths) => masks.le(LE_MASK_DATA_LENGTH).then(|| event::data_length(handle, lengths)),
             Event::Disconnected(reason) => {
                 self.state.lock(|state| state.link = None);

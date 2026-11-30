@@ -368,10 +368,8 @@ impl<const PDU: usize> Hci<'_, PDU> {
                 });
                 // Advertising that runs takes the new data at once. Directed
                 // advertising sends none, so it only keeps it, as Zephyr's
-                // ll_adv_data_set backs it up for ADV_DIRECT_IND (ull_adv.c):
-                // restarting it would also restart the 1.28 s of high duty
-                // cycle directed advertising (Core, Vol 6, Part B, 4.4.2.4.3).
-                Ok(done(opcode, if enabled && !directed { self.start_advertising() } else { SUCCESS }))
+                // ll_adv_data_set backs it up for ADV_DIRECT_IND (ull_adv.c).
+                Ok(done(opcode, if enabled && !directed { self.update_data() } else { SUCCESS }))
             },
             LE_SET_ADV_ENABLE => match params.u8()? {
                 0 => {
@@ -890,7 +888,7 @@ impl<const PDU: usize> Hci<'_, PDU> {
         })?;
         // Advertising that runs takes the new data, with a new advertising
         // data ID, at once.
-        Ok(done(opcode, if enabled { self.start_advertising() } else { SUCCESS }))
+        Ok(done(opcode, if enabled { self.update_data() } else { SUCCESS }))
     }
 
     /// LE Set Extended Advertising Parameters (v1) of the one set.
@@ -961,14 +959,15 @@ impl<const PDU: usize> Hci<'_, PDU> {
     }
 
     /// Starts advertising with the parameters and data the host set, or
-    /// changes the advertising that runs to them, or gives the reason it
-    /// does not start.
+    /// gives the reason it does not start.
+    #[cfg(not(feature = "extended-advertising"))]
     fn start_advertising(&self) -> u8 {
         self.start_advertising_by(|params, adv, scan| self.link.advertise(params, adv, scan))
     }
 
-    /// [`Self::start_advertising`] through `advertise`, which takes the
-    /// parameters, the advertising data and the scan response data.
+    /// Starts advertising through `advertise`, which takes the parameters,
+    /// the advertising data and the scan response data the host set, or
+    /// gives the reason it does not start.
     fn start_advertising_by<Advertise>(&self, advertise: Advertise) -> u8
     where
         Advertise: FnOnce(&AdvParams, &[u8], &[u8]) -> Result<(), LinkError>,
@@ -980,6 +979,15 @@ impl<const PDU: usize> Hci<'_, PDU> {
             self.state.lock(|state| state.adv_enabled = true);
         }
         status_of(result)
+    }
+
+    /// Gives the advertising that runs the data the host set. Advertising
+    /// the link layer ended, whose end the host has not read yet, stays off
+    /// and gets the data at its next enable: new data enables nothing (Core,
+    /// Vol 4, Part E, 7.8.7 and 7.8.54).
+    fn update_data(&self) -> u8 {
+        let (adv, scan) = self.state.lock(|state| (state.adv_data, state.scan_data));
+        status_of(self.link.update_advertising(adv.get(), scan.get()).map(|_runs| ()))
     }
 }
 

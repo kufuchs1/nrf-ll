@@ -1298,6 +1298,65 @@ fn enabling_the_advertising_set_again_starts_its_limits_again() {
     assert!(read(&hci).is_none());
 }
 
+/// New data for a set the link layer ended, before the host read the end,
+/// is kept for the next enable and does not start the set again: the host
+/// learns of the end once, and the set stays off (Core, Vol 4, Part E,
+/// 7.8.54), as in Zephyr's `ll_adv_aux_ad_data_set` (`ull_adv_aux.c`).
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn new_data_after_the_set_ended_does_not_start_it_again() {
+    let shared = Shared::new();
+    let hci = with_set(&shared);
+    let now = Instant::from_secs(10);
+    assert_eq!(enable_set(&hci, 0, 1), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 1).is_some());
+    assert!(shared.advertising().is_none(), "the set still runs");
+    let complete: &[u8] = &[2, 1, 6];
+    for (operation, octets) in [(Operation::Complete, complete), (Operation::Unchanged, &[])] {
+        let update = LeSetExtAdvData::new(AdvHandle::new(0), operation, false, octets);
+        assert_eq!(status_of(&hci, &update), Some(SUCCESS));
+        assert!(shared.advertising().is_none(), "new data started the set again");
+    }
+    assert_eq!(set_terminated(&hci), Some([LIMIT_REACHED, 0, 0, 0, 1]));
+    assert!(read(&hci).is_none());
+    advertise_events(&shared, now, 300);
+    assert!(shared.advertising().is_none() && !hci.state.lock(|state| state.adv_enabled));
+    // The next enable takes the data.
+    assert_eq!(enable_set(&hci, 0, 0), Some(SUCCESS));
+    let settings = assert_some!(shared.advertising());
+    assert_eq!(settings.data.get(..usize::from(settings.len)), Some(&[2, 1, 6][..]));
+}
+
+/// An end of the set the host did not read before it disabled the set, or
+/// disabled and enabled it again, is not reported: the host disabled it
+/// (Core, Vol 4, Part E, 7.7.65.18), and the enable that runs did not end.
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn an_end_of_the_set_before_the_host_disabled_it_is_not_reported() {
+    let shared = Shared::new();
+    let hci = with_set(&shared);
+    let now = Instant::from_secs(10);
+    let off = LeSetExtAdvEnable::new(false, &[]);
+    assert_eq!(enable_set(&hci, 0, 1), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 1).is_some());
+    assert_eq!(status_of(&hci, &off), Some(SUCCESS));
+    assert_eq!(enable_set(&hci, 0, 0), Some(SUCCESS));
+    assert!(read(&hci).is_none(), "the end of the enable before was reported");
+    assert!(shared.advertising().is_some() && hci.state.lock(|state| state.adv_enabled));
+    // Enabled again without the disable, or only disabled.
+    assert_eq!(enable_set(&hci, 0, 1), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 1).is_some());
+    assert_eq!(enable_set(&hci, 0, 2), Some(SUCCESS));
+    assert!(read(&hci).is_none(), "the end of the enable before was reported");
+    assert!(advertise_events(&shared, now, 2).is_some());
+    assert_eq!(status_of(&hci, &off), Some(SUCCESS));
+    assert!(read(&hci).is_none(), "an end was reported after the disable");
+    // The end of the enable that runs is reported.
+    assert_eq!(enable_set(&hci, 0, 2), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 2).is_some());
+    assert_eq!(set_terminated(&hci), Some([LIMIT_REACHED, 0, 0, 0, 2]));
+}
+
 /// LE Set Random Address sets the device's random address, which extended
 /// advertising does not use: it succeeds while the set advertises, and the
 /// set keeps its own random address, which a connectable set keeps while it

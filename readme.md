@@ -198,8 +198,10 @@ Behaviour worth knowing:
   the range's minimum. A duration ends the set with LE Advertising Set Terminated and Advertising Timeout (0x3C), a
   maximum number of events with Limit Reached (0x43), each with the completed events where the host set a maximum, as
   the specification has them (Core, Vol 4, Part E, 7.8.56 and 7.7.65.18); enabling the set again while it runs starts
-  both again with the new values, as in Zephyr's controller, and new data keeps them. TrouBLE's `accept()` then ends
-  with its timeout, so `AdvertisementParameters::timeout` and `max_events` work with `advertise_ext`. LE Set Extended
+  both again with the new values, as in Zephyr's controller, and new data keeps them. New data for a set that ended,
+  before the host read the end, is kept for the next enable and does not start the set again (7.8.54); an end the host
+  had not read when it disabled the set, or disabled and enabled it again, is not reported. TrouBLE's `accept()` then
+  ends with its timeout, so `AdvertisementParameters::timeout` and `max_events` work with `advertise_ext`. LE Set Extended
   Advertising Data takes up to 251 octets in one command, of which the set holds the 245 (242 on the nRF51) LE Read
   Maximum Advertising Data Length reports; more gets Memory Capacity Exceeded (0x07). Beside it the legacy advertising
   commands get Command Disallowed (0x0C), as the specification has it for the mix; disabling legacy advertising
@@ -297,7 +299,8 @@ host side.
   Extended advertising can end on its own (`Link::advertise_limited`): after a duration from the start of its first
   event, without starting an event that would not end within it, or after a number of events that ended without a
   connection. The duration and the count start again when the host enables the advertising again; a change of its
-  data keeps them.
+  data (`Link::update_advertising`) keeps them, and does not start advertising that ended. An end of an enable that
+  the host stopped or enabled again before it took the end does not reach it.
 - **Connections** as peripheral, with channel selection algorithm 1 or 2. Every LL control procedure a central starts
   is answered; the link layer starts the feature exchange, the PHY update to LE 2M (unless the central's features
   name neither LE 2M nor LE Coded) and, on request, the connection parameters request, data length, version exchange
@@ -453,6 +456,8 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
   list's devices, or of the directed advertising's target, instead of every key in the list.
 - Extended advertising can end after a duration or a number of events (`Link::advertise_limited`), as LE Set Extended
   Advertising Enable asks for, instead of running until a connection or the host's stop.
+- `Link::update_advertising` changes only the data of advertising that runs: it never starts advertising that ended
+  at its limits or at a connection, which `Link::advertise` would.
 - `Info::local_generated` tells whether our address on the air is a resolvable private address the link layer made,
   rather than the random address the host set (`Link::set_identity`, now the address advertising goes out from: the
   device's for legacy advertising, the set's own for extended advertising).

@@ -116,6 +116,7 @@ use crate::{
 use core::ops::{AsyncFnMut, ControlFlow};
 use core::{
     future::pending,
+    iter,
     mem,
     sync::atomic::{AtomicBool, AtomicI8, Ordering},
 };
@@ -505,7 +506,10 @@ impl Planned {
 #[non_exhaustive]
 pub enum Event {
     /// Advertising ended without a connection at one of the limits it
-    /// started with ([`Link::advertise_limited`]).
+    /// started with ([`Link::advertise_limited`]). The end of an enable
+    /// that [`Link::stop_advertising`] or a new enable followed before the
+    /// host took the event is dropped: the host stopped that advertising,
+    /// or the one that runs did not end.
     #[cfg(feature = "extended-advertising")]
     AdvertisingLimit {
         /// The advertising events sent where the limits name a number of
@@ -513,6 +517,8 @@ pub enum Event {
         events: u8,
         /// The limit that ended it.
         limit:  AdvLimit,
+        /// The enable it ended.
+        run:    Run,
     },
     /// High duty cycle directed advertising ended without a connection.
     AdvertisingTimeout,
@@ -923,7 +929,8 @@ impl Limited {
     /// limited their number, as `Num_Completed_Extended_Advertising_Events`
     /// has them (Core, Vol 4, Part E, 7.7.65.18).
     const fn end(&self, limit: AdvLimit) -> Event {
-        Event::AdvertisingLimit { events: if self.limits.max_events == 0 { 0 } else { self.events }, limit }
+        let events = if self.limits.max_events == 0 { 0 } else { self.events };
+        Event::AdvertisingLimit { events, limit, run: self.run }
     }
 
     /// The limits for an enable of the advertising, which starts them
@@ -934,12 +941,18 @@ impl Limited {
 
     /// The enable the limits belong to.
     pub(crate) const fn run(&self) -> Run { self.run }
+
+    /// The host stopped the advertising: an end of the enable that ran,
+    /// which the host may not have taken yet, belongs to no enable now.
+    pub(crate) const fn stop(&mut self) { self.restart(AdvLimits::NONE); }
 }
 
-/// An enable of advertising, which the events count towards.
+/// An enable of advertising, which the events count towards and
+/// [`Event::AdvertisingLimit`] ends.
 #[cfg(feature = "extended-advertising")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Run(u32);
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct Run(u32);
 
 /// Host state kept by the link layer.
 struct HostState {
@@ -1934,8 +1947,8 @@ impl<'shared> Link<'shared> {
     /// Extended Advertising Enable with a duration or a number of events
     /// (Core, Vol 4, Part E, 7.8.56). The limits start again, also while
     /// the advertising runs; [`Self::advertise`] keeps those of the
-    /// advertising that runs, as a change of its data does, and starts
-    /// advertising without any.
+    /// advertising that runs, as [`Self::update_advertising`] does, and
+    /// starts advertising without any.
     ///
     /// The duration starts with the first advertising event. An event that
     /// would not end within it does not start, and the advertising ends when
@@ -2172,13 +2185,19 @@ impl<'shared> Link<'shared> {
     /// `data-length`) out of the returned value, which is moved on.
     #[inline]
     pub async fn next(&self, acl: &mut AclIn) -> Rx {
-        match select(self.shared.events.receive(), self.shared.acl_in.receive()).await {
-            Either::First(event) => Rx::Event(event),
-            Either::Second(received) => {
-                *acl = received;
-                self.shared.taken_acl_in();
-                Rx::Acl
-            },
+        loop {
+            match select(self.shared.events.receive(), self.shared.acl_in.receive()).await {
+                Either::First(event) => {
+                    if Self::reaches_host(*self, event) {
+                        return Rx::Event(event);
+                    }
+                },
+                Either::Second(received) => {
+                    *acl = received;
+                    self.shared.taken_acl_in();
+                    return Rx::Acl;
+                },
+            }
         }
     }
 
@@ -2267,6 +2286,20 @@ impl<'shared> Link<'shared> {
         self.shared.wakeup.signal(());
         Ok(())
     }
+
+    /// Whether `event` reaches the host: not the end of an enable of
+    /// advertising that the host stopped or enabled again before it took
+    /// that end, as the advertising that runs did not end (Core, Vol 4,
+    /// Part E, 7.7.65.18).
+    #[cfg(feature = "extended-advertising")]
+    fn reaches_host(link: Self, event: Event) -> bool {
+        let Event::AdvertisingLimit { events: _, limit: _, run } = event else { return true };
+        link.shared.state.lock(|state| state.limited.run() == run)
+    }
+
+    /// Whether `event` reaches the host: every event does.
+    #[cfg(not(feature = "extended-advertising"))]
+    const fn reaches_host(_link: Self, _event: Event) -> bool { true }
 
     /// Asks for the central's features; [`Event::RemoteFeatures`] answers,
     /// at once with Unsupported Remote Feature (0x1A) once the central
@@ -2642,7 +2675,11 @@ impl<'shared> Link<'shared> {
     /// Ends advertising.
     #[inline]
     pub fn stop_advertising(&self) {
-        let was = self.shared.state.lock(|state| mem::take(&mut state.adv_enabled));
+        let was = self.shared.state.lock(|state| {
+            #[cfg(feature = "extended-advertising")]
+            state.limited.stop();
+            mem::take(&mut state.adv_enabled)
+        });
         if was {
             self.shared.changed.signal(());
             info!("advertising stopped");
@@ -2660,15 +2697,17 @@ impl<'shared> Link<'shared> {
         Some(received)
     }
 
-    /// Takes the next event, if one waits.
-    pub(crate) fn try_event(self) -> Option<Event> { self.shared.events.try_receive().ok() }
+    /// Takes the next event for the host, if one waits.
+    pub(crate) fn try_event(self) -> Option<Event> {
+        iter::from_fn(|| self.shared.events.try_receive().ok()).find(|event| Self::reaches_host(self, *event))
+    }
 
     /// The next event or received fragment, if one waits; a fragment goes
     /// into `acl`.
     #[inline]
     #[must_use = "a taken event or fragment is gone from the queue"]
     pub fn try_next(&self, acl: &mut AclIn) -> Option<Rx> {
-        if let Ok(event) = self.shared.events.try_receive() {
+        if let Some(event) = self.try_event() {
             return Some(Rx::Event(event));
         }
         *acl = self.shared.acl_in.try_receive().ok()?;
@@ -2712,6 +2751,35 @@ impl<'shared> Link<'shared> {
     /// the link ends: each can give room. One task waits.
     #[inline]
     pub async fn tx_room_changed(&self) { self.shared.tx_room.wait().await; }
+
+    /// Gives the advertising that runs new data, as [`Self::advertise`] with
+    /// its parameters would, and returns whether it runs. Advertising that
+    /// does not run, as it ended at one of its limits, at a connection or
+    /// by [`Self::stop_advertising`], stays off and does not keep the data:
+    /// the next start takes the data it is given, as a controller keeps the
+    /// data of a disabled advertising set for its next enable (Core, Vol 4,
+    /// Part E, 7.8.7 and 7.8.54). The advertising keeps its limits.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for data longer than the advertising's type takes,
+    /// as [`Self::advertise`] has it.
+    #[inline]
+    pub fn update_advertising(&self, adv: &[u8], scan: &[u8]) -> Result<bool, Error> {
+        let runs = self.shared.state.lock(|state| {
+            if state.connected || !state.adv_enabled {
+                return Ok(false);
+            }
+            if adv.len() > state.adv.kind.data_max() || scan.len() > SCAN_DATA_MAX || !state.adv.set_data(adv, scan) {
+                return Err(Error::Invalid);
+            }
+            Ok(true)
+        })?;
+        if runs {
+            self.shared.changed.signal(());
+        }
+        Ok(runs)
+    }
 
     /// Runs `change` on the advertising settings unless advertising filters
     /// on the accept list.

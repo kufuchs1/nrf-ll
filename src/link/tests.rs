@@ -1133,7 +1133,7 @@ fn a_duration_ends_advertising_from_its_first_event_without_an_event_beyond_it()
     assert_eq!(shared.begin_advertising_event(last, length), Ok(run));
     assert_eq!(shared.advertising_event_sent(run), Ok(Some(deadline)));
     let late = last.saturating_add(Duration::from_millis(1));
-    let ended = Event::AdvertisingLimit { events: 0, limit: AdvLimit::Duration };
+    let ended = Event::AdvertisingLimit { events: 0, limit: AdvLimit::Duration, run };
     assert_eq!(shared.begin_advertising_event(late, length), Err(ended));
     assert!(shared.advertising().is_none(), "the advertising still runs");
     // With a number of events as well, the end names the events sent.
@@ -1141,7 +1141,7 @@ fn a_duration_ends_advertising_from_its_first_event_without_an_event_beyond_it()
     let next = assert_ok!(shared.begin_advertising_event(again, length));
     assert!(next != run, "the enable is the one before");
     assert_eq!(shared.advertising_event_sent(next), Ok(Some(again.saturating_add(Duration::from_millis(100)))));
-    let counted = Event::AdvertisingLimit { events: 1, limit: AdvLimit::Duration };
+    let counted = Event::AdvertisingLimit { events: 1, limit: AdvLimit::Duration, run: next };
     assert_eq!(shared.begin_advertising_event(again.saturating_add(Duration::from_secs(1)), length), Err(counted));
 }
 
@@ -1171,7 +1171,7 @@ fn a_number_of_events_ends_advertising_after_the_events_of_its_own_enable() {
     let current = assert_ok!(shared.begin_advertising_event(now_again, length));
     assert_eq!(shared.advertising_event_sent(current), Ok(None));
     assert!(shared.advertising().is_some(), "the advertising ended early");
-    let reached = Event::AdvertisingLimit { events: 2, limit: AdvLimit::Events };
+    let reached = Event::AdvertisingLimit { events: 2, limit: AdvLimit::Events, run: current };
     assert_eq!(shared.advertising_event_sent(current), Err(reached));
     assert!(shared.advertising().is_none(), "the advertising still runs");
 }
@@ -1193,7 +1193,7 @@ fn a_change_of_limited_advertising_keeps_its_count_and_a_new_start_drops_it() {
     assert_eq!(link.advertise(&params, &[2, 1, 4], &[]), Ok(()));
     let changed = assert_ok!(shared.begin_advertising_event(now, length));
     assert_eq!(changed, run);
-    let reached = Event::AdvertisingLimit { events: 2, limit: AdvLimit::Events };
+    let reached = Event::AdvertisingLimit { events: 2, limit: AdvLimit::Events, run };
     assert_eq!(shared.advertising_event_sent(changed), Err(reached));
     // Stopped by the host, and started again without limits.
     let after = limited(link, AdvLimits::NONE.max_events(1));
@@ -1202,4 +1202,43 @@ fn a_change_of_limited_advertising_keeps_its_count_and_a_new_start_drops_it() {
     let free = assert_ok!(shared.begin_advertising_event(after, length));
     assert_eq!(shared.advertising_event_sent(free), Ok(None));
     assert!(shared.advertising().is_some(), "the limits of the enable before still apply");
+}
+
+/// New data reaches advertising that runs and keeps its limits, but does not
+/// start advertising that ended; an end the host has not taken when it
+/// stops the advertising or starts it again does not reach it.
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn new_data_does_not_start_ended_advertising_and_a_stale_end_is_dropped() {
+    let shared = Shared::new();
+    let link = Link::new(&shared);
+    assert_eq!(link.set_identity([1, 2, 3, 4, 5, 0xC6]), Ok(()));
+    let length = Duration::from_millis(3);
+    let mut acl = AclIn::EMPTY;
+    assert_eq!(link.update_advertising(&[2, 1, 6], &[]), Ok(false));
+    assert!(shared.advertising().is_none(), "new data started advertising");
+    let now = limited(link, AdvLimits::NONE.max_events(2));
+    let run = assert_ok!(shared.begin_advertising_event(now, length));
+    assert_eq!(shared.advertising_event_sent(run), Ok(None));
+    assert_eq!(link.update_advertising(&[2, 1, 4], &[]), Ok(true));
+    assert_eq!(link.update_advertising(&[0; 300], &[]), Err(Error::Invalid));
+    let reached = Event::AdvertisingLimit { events: 2, limit: AdvLimit::Events, run };
+    assert_eq!(shared.advertising_event_sent(run), Err(reached), "new data dropped the count");
+    assert!(shared.try_push_event(reached));
+    assert_eq!(link.update_advertising(&[2, 1, 6], &[]), Ok(false));
+    assert!(shared.advertising().is_none(), "new data started ended advertising");
+    assert!(matches!(link.try_next(&mut acl), Some(Rx::Event(event)) if event == reached));
+    // Started again, or stopped, before the end was taken.
+    for stop in [false, true] {
+        let again = limited(link, AdvLimits::NONE.max_events(1));
+        let ended = assert_ok!(shared.begin_advertising_event(again, length));
+        let end = assert_some!(shared.advertising_event_sent(ended).err());
+        assert!(shared.try_push_event(end));
+        if stop {
+            link.stop_advertising();
+        } else {
+            limited(link, AdvLimits::NONE);
+        }
+        assert!(link.try_next(&mut acl).is_none(), "an end of advertising stopped or started again");
+    }
 }
