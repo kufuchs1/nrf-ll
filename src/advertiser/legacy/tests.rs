@@ -4,8 +4,11 @@
 use super::*;
 #[cfg(feature = "directed-advertising")]
 use crate::advertiser::tests::{CENTRAL, LOCAL_IRK, SAMPLE_IRK, SAMPLE_PRAND, SAMPLE_RPA, directed};
-use crate::advertiser::tests::{bonded, bonded_settings, resolves, rpa};
-use core::cell::Cell;
+#[cfg(feature = "hci")]
+use crate::advertiser::tests::{bonded, bonded_settings};
+#[cfg(any(feature = "hci", feature = "directed-advertising"))]
+use crate::advertiser::tests::{resolves, rpa};
+#[cfg(feature = "hci")] use core::cell::Cell;
 
 #[cfg(feature = "directed-advertising")]
 #[test]
@@ -52,6 +55,7 @@ fn the_data_takes_31_octets_each_and_a_longer_one_changes_neither() {
     assert_eq!((settings.scan_data, settings.scan_len), ([0; SCAN_DATA_MAX], 0));
 }
 
+#[cfg(feature = "hci")]
 #[test]
 fn a_scan_request_tries_only_the_keys_of_the_accept_list_s_peers() {
     let mut settings = bonded_settings();

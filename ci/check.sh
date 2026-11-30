@@ -28,7 +28,8 @@ run cargo test --no-default-features --features nrf51,hci
 for set in event-timing directed-advertising extended-advertising extended-advertising,directed-advertising; do
     run cargo test --no-default-features --features "nrf51,hci,$set"
 done
-# The link layer alone, for a host on the link API: no hci.
+# The link layer alone, for a host on the link API: no hci, a resolving
+# list of two.
 NOHCI=defmt,event-timing,directed-advertising,extended-advertising
 for chip in nrf52832 nrf52832,data-length nrf52833,coded-phy,data-length nrf51; do
     run cargo test --no-default-features --features "$chip"

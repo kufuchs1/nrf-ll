@@ -5,12 +5,15 @@ use crate::{crypto, pdu::Peer};
 
 /// Entries of the filter accept list.
 pub const FILTER_LIST_SIZE: usize = 4;
-/// Entries of the resolving list: eight peers and one entry more.
+/// Entries of the resolving list: with the feature `hci`, eight peers and
+/// one entry more; without it, two.
 ///
 /// LE Read Resolving List Size reports them. Eight is the size Zephyr's
 /// controller has by default (`CONFIG_BT_CTLR_RL_SIZE`); the entry more is
 /// for the one with only our local key that a host such as `TrouBLE` lists
-/// ahead of its bonds (the zero public identity).
+/// ahead of its bonds (the zero public identity). A host on
+/// [`crate::link::Link`] lists its bonds alone, and two entries keep the
+/// memory each entry takes (below) for the application.
 ///
 /// Addresses resolve in software, one AES block on the ECB per listed peer
 /// key. The block takes 6 us on the nRF52832, at most 7.2 us on the
@@ -38,7 +41,7 @@ pub const FILTER_LIST_SIZE: usize = 4;
 /// sets the limit instead: each entry takes 40 bytes, in
 /// [`crate::link::Shared`] and in the link layer task's copy of the
 /// advertising.
-pub const RESOLVING_LIST_SIZE: usize = 9;
+pub const RESOLVING_LIST_SIZE: usize = if cfg!(feature = "hci") { 9 } else { 2 };
 
 /// The filter accept list.
 #[derive(Clone, Copy)]

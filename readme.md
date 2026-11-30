@@ -387,7 +387,7 @@ Each is off by default but `nrf52832` and `hci`:
 | Feature | What it adds |
 |---|---|
 | `nrf52832` (default), `nrf52833`, `nrf51` | The chip. Exactly one. |
-| `hci` (default) | The HCI transport (`hci::Hci`) and its dependencies `bt-hci` and `embedded-io`. |
+| `hci` (default) | The HCI transport (`hci::Hci`) and its dependencies `bt-hci` and `embedded-io`, and a resolving list of eight peers and TrouBLE's local entry; without it the list holds two. |
 | `coded-phy` | LE Coded on links and extended advertising. nRF52833 only. |
 | `data-length` | Payloads of up to 251 octets. nRF52 chips only, about 1.5 KB more RAM. |
 | `extended-advertising` | Extended advertising instead of legacy advertising. |

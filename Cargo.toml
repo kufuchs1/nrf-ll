@@ -26,9 +26,10 @@ event-timing = []
 directed-advertising = []
 extended-advertising = []
 # The in-process HCI transport for bt-hci's ExternalController, through
-# which TrouBLE runs on the link layer (the module `hci`). Without it the
-# crate is the link layer alone, for a host on `link::Link`, with neither
-# bt-hci nor embedded-io.
+# which TrouBLE runs on the link layer (the module `hci`), and the resolving
+# list of eight peers and TrouBLE's local entry it reports. Without it the
+# crate is the link layer alone, for a host on `link::Link`, with a
+# resolving list of two entries and neither bt-hci nor embedded-io.
 hci = ["dep:bt-hci", "dep:embedded-io"]
 # Registers the hardware RNG as embassy-crypto's global random number
 # driver, which TrouBLE's security manager draws from.

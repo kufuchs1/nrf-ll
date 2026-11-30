@@ -943,8 +943,9 @@ fn directed_advertising_from_a_private_address_targets_a_new_address_of_the_peer
 
 /// With eight peers listed beside the local entry, directed advertising to
 /// each targets an address of that peer's key, and of no other peer's, and
-/// takes that peer's local key for our own address.
-#[cfg(feature = "directed-advertising")]
+/// takes that peer's local key for our own address. Eight fit with the
+/// feature `hci`.
+#[cfg(all(feature = "directed-advertising", feature = "hci"))]
 #[test]
 fn directed_advertising_to_each_of_eight_peers_targets_an_address_of_its_key() {
     use crate::crypto::resolves_with;
