@@ -591,6 +591,10 @@ fn controls_require_exact_lengths_and_valid_parameters() {
 
 /// A channel map update whose reserved bits 37 to 39 are set takes the
 /// channels it names, as one without them: the bits are ignored on receipt.
+/// A guard of the behaviour since the reserved bits stopped ending the link:
+/// clearing them from the received map changes nothing to observe here, as
+/// [`UsedChannels::new`] reads only the 37 data channels and the link keeps
+/// no raw map.
 #[test]
 fn a_channel_map_update_ignores_its_reserved_bits() {
     let mut link = connection();
@@ -1386,7 +1390,10 @@ fn a_control_pdu_waits_unacknowledged_while_its_answer_finds_no_room() {
 
 /// The answers of the control PDUs that still wait for processing count
 /// towards the queue as well: with one answer queued and two PDUs waiting,
-/// [`QUEUE_RESERVE`] leaves no place for another.
+/// [`QUEUE_RESERVE`] leaves no place for another. The event loop processes
+/// every waiting PDU before it prepares the next event, so none waits there;
+/// this guards a change that lets one outlive [`Connection::process`], and
+/// fills the waiting PDUs by hand.
 #[test]
 fn control_pdus_waiting_for_processing_take_their_answers_places() {
     let shared = Shared::new();

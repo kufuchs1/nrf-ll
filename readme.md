@@ -273,11 +273,11 @@ host side.
 - **What the central sends** is taken as Zephyr takes it. A central's `LL_PHY_REQ` is answered with `LL_PHY_RSP` and
   our preferences also when it names no PHY this side has; the central then picks from both (Core, Vol 6, Part B,
   5.1.10). The reserved channel map bits 37 to 39 of a `CONNECT_IND`, `AUX_CONNECT_REQ` or `LL_CHANNEL_MAP_IND` are
-  ignored and cleared, and do not count toward the two channels a map needs. A PDU of the reserved LLID 0b00 is
+  ignored, cleared from the map `ConnectInd` hands on, and do not count toward the two channels a map needs. A PDU of the reserved LLID 0b00 is
   acknowledged and dropped, and so is any PDU without payload, whatever its LLID: it carries no MIC on an encrypted
   link (2.4), uses no packet counter, and reaches neither the host nor the control procedures, in every encryption
-  phase. A control PDU is acknowledged only while the queue towards the air has a place for its answer beside those
-  of the control PDUs still waiting and one kept for this side's own PDUs; otherwise the central sends it again, so a
+  phase. A control PDU is acknowledged only while the queue towards the air has a place for its answer beside one
+  kept for this side's own PDUs; otherwise the central sends it again, so a
   central that withholds its acknowledgements cannot overflow the queue and end the link with 0x22.
 - **The answer within 150 µs:** two transmit slots hold the PDU on the air and the next one, copied and, on an
   encrypted link, sealed before the event. The answer only decides, switches the slot and patches the header flags,
@@ -385,8 +385,8 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
 - A central's `LL_PHY_REQ` that names no PHY this side has gets `LL_PHY_RSP` instead of `LL_REJECT_EXT_IND` with
   0x20. Reserved channel map bits no longer refuse a connection request or end the link, and are cleared from the
   map `ConnectInd` hands on. A PDU of the reserved LLID, or a Start or Control PDU without payload, is acknowledged and
-  dropped instead of ending the link with 0x1E. A control PDU without a queue place for its answer, counting those of
-  the PDUs still waiting, is not acknowledged instead of overflowing the queue.
+  dropped instead of ending the link with 0x1E. A control PDU without a queue place for its answer is not acknowledged
+  instead of overflowing the queue.
 - While the host does not read, a newer report of the connection parameters, the PHYs or the data lengths takes the
   place of one of its kind that waits for room, and the connection keeps 10 events instead of 3, one for each the host
   can be owed, so a run of updates from the central no longer ends the link with Hardware Failure (0x03).

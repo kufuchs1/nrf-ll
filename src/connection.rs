@@ -3102,7 +3102,9 @@ impl Connection {
         // acknowledged and the central sends it again (Core, Vol 6, Part B,
         // 4.5.9), where a full queue would end the link. Zephyr's remote
         // procedures likewise wait for a TX buffer (`llcp_tx_alloc_peek` in
-        // `ull_llcp_remote.c`).
+        // `ull_llcp_remote.c`). The event loop calls this only after
+        // [`Self::process`] emptied `pending`, so its terms count nothing
+        // today; they keep the count right should a PDU ever wait longer.
         let answers =
             QUEUE_LEN.saturating_sub(self.queue.len()).saturating_sub(self.pending.len()).saturating_sub(QUEUE_RESERVE);
         let free = RX_SLOTS.saturating_sub(self.pending.len()).min(answers);
