@@ -229,23 +229,23 @@ The link layer's security does not depend on the host, and the transport keeps i
 - **Privacy.** Resolvable private addresses from the identity resolving key in the resolving list, renewed at the
   timeout the host sets, also while advertising runs, together with the target of directed advertising; the central's
   resolvable private address is resolved for the filter accept list, directed advertising and the connection complete
-  event. Directed advertising from a private address targets a resolvable private address made with the peer's key,
-  also without address resolution, as in Zephyr, and a central that answers from that target counts as the peer; its
-  other private addresses need address resolution. The local key is that of the peer the advertising parameters name, and without one the identity address goes
-  on air. Where they name no listed peer, as TrouBLE's zero address does, undirected advertising takes the first local
-  key in the list rather than the identity address, a deliberate deviation for hosts that give every peer the same
-  key. Advertising whose local key the host removes moves to the identity address. A peer added again with the same
-  keys keeps its entry and privacy mode; with other keys, or with another peer's identity resolving key, it is refused
-  with Invalid HCI Command Parameters (0x12). Any public or static random identity is listed, the zero public address
-  included, which TrouBLE lists with only the local key before any bond exists (Core, Vol 4, Part E, 7.8.38; as
-  Zephyr). Removing a peer the list does not hold answers Unknown Connection Identifier (0x02, 7.8.39). The list
-  holds that entry and eight peers, Zephyr's default size, and LE Read Resolving List Size reports 9; a tenth entry is
-  refused with Memory Capacity Exceeded (0x07). Addresses resolve in software, one AES block on the ECB per key, and
-  the checks within the interframe space try only the keys that can pass: those of the filter accept list's devices,
-  at most four, for its filter policy, and the target's alone for directed advertising. On the nRF52 chips four keys
-  take about 55 µs of the about 140 µs before a scan response starts; on the nRF51 one key fits there, and a later
-  refusal cuts the scan response short (`late_scan_decisions`). The whole list is resolved only for the identity in
-  the connection complete event, before the first connection event (`RESOLVING_LIST_SIZE` in
+  event. Directed advertising from a private address targets a resolvable private address made with the peer's key, also
+  without address resolution, as in Zephyr, and a central that answers from that target counts as the peer; its other
+  private addresses need address resolution. The local key is that of the peer the advertising parameters name, and
+  without one the identity address goes on air. Where they name no listed peer, as TrouBLE's zero address does,
+  undirected advertising takes the first local key in the list rather than the identity address, a deliberate deviation
+  for hosts that give every peer the same key. Advertising whose local key the host removes moves to the identity
+  address. A peer added again with the same keys keeps its entry and privacy mode; with other keys, or with another
+  peer's identity resolving key, it is refused with Invalid HCI Command Parameters (0x12). Any public or static random
+  identity is listed, the zero public address included, which TrouBLE lists with only the local key before any bond
+  exists (Core, Vol 4, Part E, 7.8.38; as Zephyr). Removing a peer the list does not hold answers Unknown Connection
+  Identifier (0x02, 7.8.39). The list holds that entry and eight peers, Zephyr's default size, and LE Read Resolving
+  List Size reports 9; a tenth entry is refused with Memory Capacity Exceeded (0x07). Addresses resolve in software, one
+  AES block on the ECB per key, and the checks within the interframe space try only the keys that can pass: those of the
+  filter accept list's devices, at most four, for its filter policy, and the target's alone for directed advertising. On
+  the nRF52 chips four keys take about 55 µs of the about 140 µs before a scan response starts; on the nRF51 one key
+  fits there, and a later refusal cuts the scan response short (`late_scan_decisions`). The whole list is resolved only
+  for the identity in the connection complete event, before the first connection event (`RESOLVING_LIST_SIZE` in
   [`src/advertiser/privacy.rs`](src/advertiser/privacy.rs) has the figures).
 
 What stays the host's job: pairing, bonding and their policy. TrouBLE's security manager handles LE Secure
