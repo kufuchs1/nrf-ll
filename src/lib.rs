@@ -246,7 +246,8 @@ mod tests {
 
     /// The groups of the self-disabling channels: the clock's 0 and 1, and
     /// on the nRF52 chips the turnaround's 4, which arms TIMER1's compare to
-    /// the radio for one turnaround at a time.
+    /// the radio for one turnaround at a time. The mask only: the group's
+    /// setup in `switch_timer::init` is checked on the target.
     #[test]
     fn the_link_layer_s_groups_include_the_turnaround_s_on_the_nrf52_chips() {
         #[cfg(feature = "_nrf52")]

@@ -1,5 +1,12 @@
 //! The PHYs' values in the link layer's fields and their times on air, and
 //! the turnarounds of a connection event.
+//!
+//! The turnarounds run the generic [`turn`] over stand-ins of the hardware,
+//! which model it: the nRF52 timer with its PPI channel in or outside its
+//! self-disabling group, and the nRF51's shortcuts. What sets the hardware
+//! up is checked only on the target, not here: the group and FORK that
+//! `switch_timer::init` gives channel 5, and the calls of `Radio::turn` in
+//! `Connection::respond` and `Connection::start_answer`.
 
 #[cfg(feature = "coded-phy")]
 use super::{CODED_ADDRESS_US, Coding};
@@ -498,7 +505,9 @@ fn a_turnaround_to_receive_armed_after_our_answer_ended_ends_the_event() {
 /// it. With channel 5 in its self-disabling group that compare enables
 /// nothing, so a CPU held up past it sends no second answer, also for the
 /// last answer of an event; without the group it sent our answer again
-/// before the late arming could stop it.
+/// before the late arming could stop it. The stand-in's group is a model:
+/// that `switch_timer::init` puts channel 5 in group 4 is checked only on
+/// the target.
 #[test]
 fn the_turnaround_timer_enables_the_radio_once_per_arming() {
     let delays = [(TX_END_US.strict_add(TXEN_US).strict_add(20), 0)];
