@@ -1472,6 +1472,40 @@ fn events_at_instant(link: &mut Connection) -> usize {
     queued(&shared)
 }
 
+/// A connection update resets the supervision timer at its instant (Core,
+/// Vol 6, Part B, 5.1.1), as Zephyr does: a shorter timeout counts from the
+/// instant's anchor, not from the last packet before it. A last packet after
+/// that anchor keeps its time.
+#[test]
+fn a_connection_update_restarts_the_supervision_timer_at_its_instant() {
+    let mut link = connection();
+    link.establishment_deadline = None;
+    link.anchor = At(10_000);
+    link.last_valid = At(10_000);
+    // Interval 12 units (15 ms) as before, timeout 100 ms, at event 10.
+    link.handle_control(&[OP_CONNECTION_UPDATE_IND, 1, 0, 0, 12, 0, 0, 0, 10, 0, 10, 0], true);
+    assert_eq!(link.abort, None);
+    link.counter = 10;
+    let instant = link.expected_anchor();
+    assert_eq!(instant, At(10_000 + 10 * 15_000));
+    link.apply_instants(&Shared::with_all_events());
+    assert_eq!(link.timeout, Micros(100_000));
+    assert_eq!(link.last_valid, instant);
+    assert!(link.ended(instant.after(Micros(99_999))).is_none());
+    assert!(matches!(link.ended(instant.after(Micros(100_000))), Some(Ended::Lost)));
+    // An update whose instant's anchor, 15 ms after the last, comes before
+    // the last packet leaves the timer to that packet.
+    link.anchor = instant;
+    link.anchor_counter = 10;
+    link.last_valid = instant.after(Micros(30_000));
+    link.handle_control(&[OP_CONNECTION_UPDATE_IND, 1, 0, 0, 12, 0, 0, 0, 10, 0, 11, 0], true);
+    assert_eq!(link.abort, None);
+    link.counter = 11;
+    link.apply_instants(&Shared::with_all_events());
+    assert!(link.param_update.is_none());
+    assert_eq!(link.last_valid, instant.after(Micros(30_000)));
+}
+
 #[test]
 fn the_host_learns_of_updates_that_change_something_or_that_it_asked_for() {
     let mut link = encrypted();

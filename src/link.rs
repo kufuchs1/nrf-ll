@@ -340,7 +340,7 @@ pub enum End {
     /// The central terminated the link with this error code.
     Remote(u8),
     /// The supervision timeout expired: no packet from the central for that
-    /// long.
+    /// long, or since the instant of a connection update.
     Timeout,
 }
 
@@ -2123,7 +2123,9 @@ impl<'shared> Link<'shared> {
     }
 
     /// The averaged signal strength of the link's packets in dBm, `None`
-    /// before the first or without the link.
+    /// before the first or without the link. A packet whose answer came only
+    /// after the radio started sending is left out: our own packet may have
+    /// measured it.
     #[inline]
     #[must_use = "the strength is only read"]
     pub fn rssi(&self, epoch: Epoch) -> Option<i8> {

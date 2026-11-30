@@ -219,16 +219,21 @@ host side.
   is answered; the link layer starts the feature exchange, the PHY update to LE 2M (unless the central's features
   name neither LE 2M nor LE Coded) and, on request, the connection parameters request, data length, version exchange
   and LE ping. A link whose central sends nothing in its first six
-  intervals ends with 0x3E; the supervision timeout runs from the central's first packet.
+  intervals ends with 0x3E; the supervision timeout runs from the central's first packet, and starts again with the
+  new timeout at the instant of a connection update (Core, Vol 6, Part B, 5.1.1; as Zephyr).
 - **The answer within 150 µs:** two transmit slots hold the PDU on the air and the next one, copied and, on an
   encrypted link, sealed before the event. The answer only decides, switches the slot and patches the header flags,
   which the MIC does not cover. An answer that comes too late resends the previous PDU with its previous flags, which
   the central takes as a retransmission. On the nRF52 chips TIMER1 times the turnaround (the fast ramp-up does not work
-  with the radio's own interframe timing); the nRF51 uses the radio's shortcuts.
+  with the radio's own interframe timing); the nRF51 uses the radio's shortcuts. The signal strength of the central's
+  packet is read before the answer, and left out of the averaged RSSI and the power control with a late answer, as
+  our own packet's access address may have measured it.
 - **Late starts are losses, not hangs.** Every radio start and turnaround armed on a timer compare is checked after it
   was armed. One that was armed after its time, because the CPU was held up, counts as a missed packet: the
   connection event is missed (anchor unchanged, window widening grows, supervision timeout runs on), the advertising
-  channel is skipped, the scan response or `AUX_CONNECT_RSP` is not sent. Every wait on the radio is bounded. The
+  channel is skipped, the scan response or `AUX_CONNECT_RSP` is not sent. An answer whose start passed, also one
+  with different PHYs per direction that TIMER0 starts once the radio switched PHY, is not sent, and the central sends
+  its packet again; the power control does not take that loss for the path's. Every wait on the radio is bounded. The
   link's counters report these starts (`Counters::late_starts`).
 - **Peripheral latency** is used only while the link is quiet: not during the first second, not within 200 ms or 8
   events after a payload in either direction, and not while the host holds it off. After an event in which it heard
@@ -276,7 +281,11 @@ a `Connection` 1248 and the link layer task's future 2120 on thumbv6m ([`src/chi
 
 - The host is gone; the HCI transport, the key generation on received data and the `embassy-crypto` driver are new.
 - A radio start or turnaround armed after its time is a lost packet instead of a wait that never ends, in the
-  connection, legacy and extended advertising and the scan response.
+  connection, legacy and extended advertising and the scan response; an answer with different PHYs per direction
+  whose start passed is not sent instead of ending the link with Hardware Failure (0x03).
+- The signal strength read with a late answer is left out of the averaged RSSI and the power control.
+- The supervision timer starts again at the instant of a connection update, with the new timeout, instead of
+  counting that timeout from the last packet before the instant.
 - An `LL_UNKNOWN_RSP` for a procedure of ours that arrives while the central's encryption procedure runs ends that
   procedure with 0x1A instead of the link (Core, Vol 6, Part B, 5.1.3.1), within the limits above; an unknown
   response that names the central's own PHY procedure no longer ends it.

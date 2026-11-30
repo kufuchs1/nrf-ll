@@ -664,6 +664,25 @@ fn a_loss_after_a_late_answer_is_not_the_path() {
     assert!(!link.late_answer);
 }
 
+/// The signal strength read with a late answer may be our own packet's:
+/// the power control takes only that of an answer in place before the radio
+/// started sending.
+#[test]
+fn the_signal_strength_of_a_late_answer_is_dropped() {
+    let shared = Shared::new();
+    let mut link = connection();
+    link.start_slots(&shared);
+    link.prepare_room(&shared);
+    let packet = Some((Llid::Continuation.bits() | NESN, 0, true));
+    let late = assert_some!(link.decide(packet, At(1000), true, &shared));
+    link.after_answer(late, &PacketBuffer::ZERO, (Some(40), true, Micros(0)), &shared);
+    assert_eq!(for_phy_mut(&mut link.power, link.tx_phy).average_dbm(), None);
+    let next = Some((Llid::Continuation.bits() | SN, 0, true));
+    let in_time = assert_some!(link.decide(next, At(2000), true, &shared));
+    link.after_answer(in_time, &PacketBuffer::ZERO, (Some(60), false, Micros(0)), &shared);
+    assert_eq!(for_phy_mut(&mut link.power, link.tx_phy).average_dbm(), Some(-60_i32));
+}
+
 #[test]
 fn host_data_queued_during_the_sleep_goes_out_at_that_event() {
     let shared = Shared::new();

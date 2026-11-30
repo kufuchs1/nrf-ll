@@ -1066,15 +1066,20 @@ impl Connection {
     /// The work of an answer once it is in place: the signal strength, the
     /// received packet for the host or for after the event, what an
     /// acknowledgement completes, a loss for the power control, and the
-    /// counters. `answer_us` is how long after the END the answer was in
-    /// place, and `late` whether the radio had started sending before.
+    /// counters. `sample` is the signal strength read before `late`, whether
+    /// the radio had started sending our answer, and `answer_us` how long
+    /// after the END the answer was in place. The sample of a late answer is
+    /// dropped, for the power control and the receiver's counts: our own
+    /// packet's access address may have measured it.
     fn after_answer(
         &mut self,
         decision: Decision,
         rx: &PacketBuffer,
-        (signal, late, answer_us): (Option<u8>, bool, Micros),
+        (sample, late, answer_us): (Option<u8>, bool, Micros),
         shared: &Shared,
     ) {
+        let signal = if late { None } else { sample };
+        self.reception.heard(self.phy, signal);
         if decision.central.is_some()
             && let Some(rssi) = signal
         {
@@ -1220,6 +1225,16 @@ impl Connection {
             self.interval = update.interval;
             self.latency = update.latency;
             self.timeout = update.timeout;
+            // The supervision timer is reset at the instant (Core, Vol 6,
+            // Part B, 5.1.1), with the new timeout: measured from the last
+            // packet before it, a shorter one could end the link before the
+            // new transmit window was searched. Zephyr's peripheral clears
+            // its countdown when the update applies (`supervision_expire` in
+            // `ull_conn_update_parameters`, `ull_conn.c`). The timer never
+            // runs back to before the last packet.
+            if old_anchor.ahead_of(self.last_valid).is_some() {
+                self.last_valid = old_anchor;
+            }
             self.param_update = None;
             // The host learns of updates that change something or that it
             // asked for (Core, Vol 6, Part B, 5.1.1), once per LE Connection
@@ -3122,10 +3137,11 @@ impl Connection {
     /// the interframe space nothing writes to the buffer the radio points
     /// at but that header byte, nothing copies, seals or searches a queue,
     /// and nothing asks the host; the signal strength is read before the
-    /// decision, while it is still the central's packet's, and the received
-    /// packet is stashed and the counters are taken once the answer is in
-    /// place. A function of its own, outside the event loop's future, so
-    /// its cycles can be counted on the firmware's ELF.
+    /// decision, while it is still the central's packet's (a late answer
+    /// drops it), and the received packet is stashed and the counters are
+    /// taken once the answer is in place. A function of its own, outside the
+    /// event loop's future, so its cycles can be counted on the firmware's
+    /// ELF.
     #[inline(never)]
     fn respond(
         &mut self,
@@ -3143,7 +3159,10 @@ impl Connection {
         // starts another sample (`switch_timer::arm` keeps the RSSI shortcuts
         // on), which a late answer would otherwise read in its place. Zephyr
         // reads `radio_rssi_is_ready` at the top of `isr_rx` too
-        // (`lll_conn.c`).
+        // (`lll_conn.c`). Read before the check for a late answer below, it
+        // is the central's whenever that answer was in time; a CPU held up
+        // past our access address before it got here reads ours, so
+        // `after_answer` drops the sample of a late answer.
         let rssi = radio.rssi();
         let [header, len, ..] = rx.0;
         let encrypted = self.encryption.phase.rx_on() && len != 0;
@@ -3192,7 +3211,6 @@ impl Connection {
             // it cannot run on into the next seal.
             crypto::stop();
         }
-        self.reception.heard(self.phy, rssi);
         self.after_answer(decision, rx, (rssi, late, answer_us), shared);
         if !sent {
             self.unsent_answer();
