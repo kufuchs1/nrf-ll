@@ -28,6 +28,10 @@ use core::sync::atomic::{Ordering, compiler_fence};
 /// 230 us after the END of the central's packet for an empty PDU, also when
 /// the answer came late.
 pub const SET_IN_ANSWER: bool = true;
+/// Longest wait for the radio's DISABLED once the packet before it ended:
+/// it comes a few microseconds after that END, and the bound leaves the
+/// CPU's wake as much again as the interframe space.
+const WAIT_US: u32 = 300;
 
 /// Sets what the radio does after the current packet. A turnaround to send
 /// follows a reception, whose signal strength the radio measures; during our
@@ -46,16 +50,33 @@ pub fn arm(turnaround: Turnaround) {
     });
 }
 
+/// Whether the turnaround [`arm`] just set came before the DISABLED of the
+/// packet under way, at which the shortcut acts: the disabled event of the
+/// packet before must have been cleared. A turnaround set after that
+/// DISABLED never starts, and the shortcut it replaced may have enabled the
+/// radio already; the caller then disables the radio.
+#[inline]
+#[must_use = "a late turnaround leaves the radio to be disabled"]
+pub fn armed_in_time() -> bool {
+    compiler_fence(Ordering::SeqCst);
+    REGS.events_disabled().read() == 0
+}
+
 /// Nothing to set up: the radio times its turnarounds itself, with the
 /// interframe space the radio driver sets.
 #[inline]
 pub const fn init() {}
 
 /// Sleeps until the radio was disabled after the packet, which enabled it
-/// again through the shortcut, and clears the disabled event.
+/// again through the shortcut, and clears the disabled event. Returns
+/// whether it was; a DISABLED that never comes ends the wait after
+/// [`WAIT_US`] on the RTC. Call it once the packet before the turnaround
+/// ended.
 #[inline]
-pub fn wait() {
-    Radio::sleep_on(|w| w.set_disabled(true), || REGS.events_disabled().read() != 0);
+#[must_use = "a turnaround that did not come leaves the radio to be disabled"]
+pub fn wait() -> bool {
+    let switched = Radio::sleep_within(WAIT_US, |w| w.set_disabled(true), || REGS.events_disabled().read() != 0);
     REGS.events_disabled().write_value(0);
     compiler_fence(Ordering::SeqCst);
+    switched
 }

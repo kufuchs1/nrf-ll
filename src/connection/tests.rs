@@ -2817,6 +2817,87 @@ fn the_host_gets_the_counters_of_the_link_with_the_largest_drift_and_how_it_ende
 }
 
 #[test]
+fn an_event_whose_radio_start_came_late_is_missed_like_one_not_heard() {
+    let shared = Shared::new();
+    let counters = Link::new(&shared);
+    let mut link = latent(false);
+    link.latency = 0;
+    let before = link.window();
+    let expected = link.enable_at(link.counter);
+    assert_eq!(before.enable, expected);
+    // The receiver's start passed before it was armed, or never came: the
+    // exchange gives up and returns no anchor, as the run loop then takes
+    // it.
+    for _ in 0_i32..3_i32 {
+        let heard_before = link.listening();
+        link.count_late_start();
+        link.note_miss(5, link.window());
+        link.listened(heard_before);
+        link.counter = link.counter.wrapping_add(1);
+    }
+    // No anchor came: the anchor and the supervision timeout stay where
+    // the last packet put them, and each event counts as missed.
+    assert_eq!((link.anchor, link.anchor_counter, link.last_valid), (At(5_000_000), 1000, At(5_000_000)));
+    assert_eq!((link.stats.missed, link.stats.late_starts), (3, 3));
+    // The window of the next event widens for the time since that anchor.
+    let after = link.window();
+    let nominal = link.anchor.after(link.interval.wrapping_mul(3));
+    assert!(nominal.since(after.enable) > link.anchor.since(before.enable));
+    // Late starts until the supervision timeout end the link as lost, as
+    // events not heard do.
+    assert!(link.ended(link.last_valid.after(link.timeout).before(Micros(1))).is_none());
+    assert!(matches!(link.ended(link.last_valid.after(link.timeout)), Some(Ended::Lost)));
+    link.report(link.report_at, CrystalStats { late: 0, lead: Micros(900) }, &shared);
+    assert_eq!((counters.counters().late_starts, counters.counters().missed), (3, 3));
+}
+
+#[test]
+fn a_transmit_window_whose_radio_start_came_late_moves_to_the_next_event() {
+    let mut link = connection();
+    let window = match link.expect {
+        Expect::Window { start, size } => Some((start, size)),
+        Expect::Anchor => None,
+    };
+    let (start, size) = assert_some!(window, "a new link expects its transmit window");
+    let first = link.window();
+    link.count_late_start();
+    let channel = link.hopping.channel(&link.map, link.counter);
+    link.note_miss(channel, first);
+    link.counter = link.counter.wrapping_add(1);
+    // The window moves one interval on, the same size, and the link has
+    // not started: the establishment deadline still runs.
+    assert!(
+        matches!(link.expect, Expect::Window { start: moved, size: same } if moved == start.after(link.interval) && same == size)
+    );
+    assert!(link.establishment_deadline.is_some());
+    // Its start moves on with it, less the widening that grew meanwhile.
+    let moved = link.window().enable.since(first.enable);
+    assert!(moved < link.interval && moved > Micros::ZERO);
+}
+
+#[test]
+fn an_answer_that_did_not_go_out_is_no_loss_of_the_path() {
+    let shared = Shared::new();
+    let mut link = connection();
+    link.start_slots(&shared);
+    link.prepare_room(&shared);
+    let level = for_phy_mut(&mut link.power, link.tx_phy).level();
+    // The answer was decided and taken, but its start came too late.
+    let first = assert_some!(link.decide(Some((Llid::Continuation.bits(), 0, true)), At(1000), true, &shared));
+    link.after_answer(first, &PacketBuffer::ZERO, (None, false, Micros(0)), &shared);
+    link.unsent_answer();
+    assert!(link.late_answer);
+    // The central did not hear it and sends its packet again, which
+    // acknowledges nothing of ours: a retransmission, and no step up of the
+    // transmit power.
+    let again = assert_some!(link.decide(Some((Llid::Continuation.bits(), 0, true)), At(2000), true, &shared));
+    assert!(again.nacked && again.duplicate);
+    link.after_answer(again, &PacketBuffer::ZERO, (None, false, Micros(0)), &shared);
+    assert_eq!(for_phy_mut(&mut link.power, link.tx_phy).level(), level);
+    assert_eq!(link.stats.retx, 1);
+}
+
+#[test]
 fn each_end_but_a_reset_names_how_the_link_ended() {
     assert_eq!(Ended::Lost.link_end(), Some(End::Timeout));
     assert_eq!(Ended::Terminated(0x13).link_end(), Some(End::Remote(0x13)));

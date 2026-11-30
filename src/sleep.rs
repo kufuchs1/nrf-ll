@@ -13,7 +13,11 @@
 //! cleared before the condition is checked and the CPU sleeps, so an event
 //! that comes in between still wakes it. Only the short waits for an RTC0
 //! compare a few ticks ahead use [`until_tick`], whose RTC0 TICK backstop
-//! ends a wait whose compare was written too late.
+//! ends a wait whose compare was written too late, and the short waits for a
+//! radio start that a TIMER0 or TIMER1 compare or a radio shortcut triggers
+//! use [`until_within`], which gives up after a number of RTC ticks: a
+//! compare written after its time never fires, and nothing else would end
+//! the wait.
 
 use cortex_m::{asm, peripheral::SCB};
 use embassy_nrf::{
@@ -23,6 +27,11 @@ use embassy_nrf::{
 
 /// Bit of SCB SCR that turns a newly pending interrupt into a wake event.
 const SEVONPEND: u32 = 1_u32.strict_shl(4);
+/// Mask of the 24-bit RTC counter.
+const RTC_MASK: u32 = 0x00FF_FFFF;
+/// RTC ticks a bounded wait counts on top of its time: the tick it started
+/// in may be about to end, and the tick it ends in may have just begun.
+const ROUNDING_TICKS: u32 = 2;
 
 /// Clears the TICK event and every wake source the link layer uses.
 fn clear() {
@@ -84,6 +93,36 @@ where
     sleep(ready);
 }
 
+/// Sleeps until `ready` holds or `us` microseconds passed on the RTC,
+/// waking at least every RTC tick (30.5 us). Returns whether `ready` held.
+///
+/// For the short waits on a radio start that hardware triggers: a TIMER0
+/// compare, the TIMER1 compare of a turnaround, or a radio shortcut. Such a
+/// start set up after its time never comes, and the wait would last
+/// forever; the bound runs on RTC0, which runs whatever TIMER0 and TIMER1
+/// do. The bound is generous: it is a backstop for a late start the caller
+/// did not detect, and an expired bound is handled as the start missed.
+#[inline]
+pub fn until_within<Ready>(us: u32, mut ready: Ready) -> bool
+where
+    Ready: FnMut() -> bool,
+{
+    let since = RTC.counter().read().counter();
+    let ticks = bound_ticks(us);
+    until_tick(|| ready() || ticks_past(since, RTC.counter().read().counter(), ticks));
+    ready()
+}
+
+/// The RTC ticks a bounded wait of `us` microseconds counts: whole ticks of
+/// 15625/512 us and [`ROUNDING_TICKS`], so that it never ends early.
+const fn bound_ticks(us: u32) -> u32 {
+    u64::from(us).wrapping_shl(9).div_ceil(15_625).saturating_cast::<u32>().saturating_add(ROUNDING_TICKS)
+}
+
+/// Whether the 24-bit RTC counter went more than `ticks` past `since` when
+/// it reads `now`, across its wrap.
+const fn ticks_past(since: u32, now: u32, ticks: u32) -> bool { now.wrapping_sub(since) & RTC_MASK > ticks }
+
 /// Sleeps until `ready` holds, waking at least every RTC tick (30.5 us), for
 /// waits of a few ticks on RTC0 compares that may have been missed.
 #[inline]
@@ -95,4 +134,34 @@ where
     sleep(ready);
     RTC.intenclr().write(|w| w.set_tick(true));
     clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bounded_wait_counts_whole_ticks_and_never_ends_early() {
+        // 150 us are 4.9 ticks: five, and the two of the rounding.
+        assert_eq!(bound_ticks(150), 7);
+        assert_eq!(bound_ticks(0), 2);
+        // A tick is 30.5 us: the wait ends once more ticks than the bound
+        // passed, at least the time asked for.
+        for us in [0_u32, 1, 30, 31, 150, 300, 1000, 17_040] {
+            let ticks = bound_ticks(us);
+            assert!(u64::from(ticks).strict_mul(15_625).strict_div(512) >= u64::from(us), "{us} us");
+        }
+    }
+
+    #[test]
+    fn the_bound_of_a_wait_holds_across_the_wrap_of_the_rtc() {
+        assert!(!ticks_past(100, 100, 7));
+        assert!(!ticks_past(100, 107, 7));
+        assert!(ticks_past(100, 108, 7));
+        // The 24-bit counter wraps from 0xFF_FFFF to 0.
+        assert!(!ticks_past(0x00FF_FFFE, 0x0000_0005, 7));
+        assert!(ticks_past(0x00FF_FFFE, 0x0000_0006, 7));
+        // A counter read with stray upper bits still counts on 24 bits.
+        assert!(!ticks_past(0x00FF_FFFE, 0x0100_0005, 7));
+    }
 }

@@ -26,10 +26,15 @@
 //! A packet whose TXEN is no longer [`MIN_LEAD_US`] ahead when the radio is
 //! armed is skipped: a late primary costs that channel, while the others
 //! keep their times and their pointers stay right; a late auxiliary packet
-//! ends the event. The counters count both, and the connection requests
-//! decided late: their answer's pointer came after the radio had started
-//! the answer, or their check ended after the answer did
-//! ([`decision_budget_us`]).
+//! ends the event. So does a start whose compare does not come although it
+//! was ahead when armed, which [`Clock::wait_started`] gives up on, and a
+//! turnaround to the request's reception that does not come or was set
+//! after the `AUX_ADV_IND` ended. The counters count these, and the
+//! connection requests decided late: their answer's pointer came after the
+//! radio had started the answer, or their check ended after the answer did
+//! ([`decision_budget_us`]), or their answer's turnaround or start came too
+//! late. Every wait on a packet that hardware starts is bounded, so a start
+//! that does not come costs the packet, never the link layer.
 
 use super::{Accepted, CHANNELS, LISTEN_US, Settings, Setup};
 use crate::{
@@ -578,6 +583,18 @@ fn arm(radio: &mut Radio<'_>, clock: &mut Clock<'_>, at: At) -> bool {
     false
 }
 
+/// Waits until the start armed at `at` came. Returns false, with the radio
+/// disabled, if it did not: its compare would have been checked ahead when
+/// armed, so this is the backstop that keeps the wait for the packet from
+/// lasting forever.
+fn start_came(radio: &mut Radio<'_>, clock: &mut Clock<'_>, at: At) -> bool {
+    if clock.wait_started(at) {
+        return true;
+    }
+    radio.disable();
+    false
+}
+
 /// Airtime of a packet with `payload_len` octets of payload on `phy`.
 ///
 /// It is the preamble, access address, header, payload and CRC, at 8 us per
@@ -721,7 +738,8 @@ pub(crate) fn event(
         // event returns, and no turnaround follows it; every path out waits
         // until the radio is disabled.
         unsafe { radio.prepare_send(pdu.as_bytes()) }
-        if !arm(radio, clock, primary_txen(first, primary, index)) {
+        let txen = primary_txen(first, primary, index);
+        if !arm(radio, clock, txen) || !start_came(radio, clock, txen) {
             count(&LATE_STARTS);
             continue;
         }
@@ -738,7 +756,8 @@ pub(crate) fn event(
     // receives the request into it; the buffer lives until the event
     // returns, and every path out waits until the radio is disabled.
     unsafe { radio.prepare(&mut pdus.auxiliary, Turnaround::Receive) }
-    let accepted = if arm(radio, clock, aux_txen(first, primary, pdus.count, pdus.phy)) {
+    let txen = aux_txen(first, primary, pdus.count, pdus.phy);
+    let accepted = if arm(radio, clock, txen) && start_came(radio, clock, txen) {
         radio.wait_end();
         // The READY of the `AUX_ADV_IND` goes, so that the receiver's own
         // tells its ready time; the turnaround enables it 41 us after the
@@ -776,14 +795,21 @@ pub(crate) fn event(
 /// answer under way within the budget, of a central the filter policy or the
 /// directed target refuses, is no timing failure and not counted. On LE
 /// Coded, whose answer is armed once the request ended, also those whose
-/// answer could not be armed in time.
+/// answer could not be armed in time. And those whose answer's turnaround
+/// was set only after the request had ended, or did not come, or whose
+/// answer's start on LE Coded did not come: no answer goes out, and the
+/// request is refused, as if lost.
 #[inline]
 #[must_use = "the count is only read"]
 pub fn late_connect_decisions() -> u32 { LATE_CONNECT_DECISIONS.load(Ordering::Relaxed) }
 
-/// Packets skipped because their TXEN was less than [`MIN_LEAD_US`] ahead
-/// when the radio was armed: a primary, which costs its channel, or the
-/// auxiliary packet, which costs the event.
+/// Packets skipped because their start was too close, or did not come.
+///
+/// Their TXEN was less than [`MIN_LEAD_US`] ahead when the radio was
+/// armed, or their start did not come: a primary, which costs its channel,
+/// or the auxiliary packet, which costs the event. And listens for a request
+/// after the auxiliary packet that the turnaround did not start, or that it
+/// started too late to answer.
 #[inline]
 #[must_use = "the count is only read"]
 pub fn late_starts() -> u32 { LATE_STARTS.load(Ordering::Relaxed) }
@@ -829,8 +855,18 @@ fn listen(
     // SAFETY: `buffer` is borrowed for this event; every path out waits
     // until the radio is disabled.
     unsafe { radio.set_buffer(buffer) }
-    radio.wait_switched();
-    radio.set_turnaround(Turnaround::Transmit);
+    // The reception started; the answer follows a request's END, which must
+    // not have come before its turnaround was set.
+    if !radio.wait_switched() {
+        count(&LATE_STARTS);
+        radio.disable();
+        return None;
+    }
+    if !radio.set_turnaround_before_end(Turnaround::Transmit) {
+        count(&LATE_CONNECT_DECISIONS);
+        radio.disable();
+        return None;
+    }
     radio.clear_address();
     let sent = clock.end_time();
     let deadline = sent.after(Micros(LISTEN_US));
@@ -883,13 +919,23 @@ fn listen(
     unsafe { radio.set_send_buffer(answer.as_bytes()) }
     let late = radio.tx_started();
     listens.rssi_heard = radio.rssi();
-    if radio::TURNAROUND_IN_ANSWER {
+    // Whether the turnaround that sends the answer was cleared before the
+    // answer ended, here on the nRF51, below on the nRF52 chips: if not, it
+    // may send the answer a second time.
+    let cleared_in_answer = if radio::TURNAROUND_IN_ANSWER {
         // The nRF51's DISABLED to TXEN shortcut started the answer a few
         // microseconds after the request's END. Disarmed now, it cannot
         // send the answer again once it ended, however long the check takes.
-        radio.wait_switched();
-        radio.set_turnaround(Turnaround::None);
-    }
+        if !radio.wait_switched() {
+            // No DISABLED, no answer: the request goes unanswered.
+            count(&LATE_CONNECT_DECISIONS);
+            radio.disable();
+            return None;
+        }
+        Some(radio.set_turnaround_before_end(Turnaround::None))
+    } else {
+        None
+    };
     let request = (!late).then(|| accepted_request(settings, &buffer.0)).flatten();
     // Late: the answer was pointed at after it started, or it ended before
     // the check did, past `decision_budget_us`, when a refusal no longer
@@ -907,14 +953,27 @@ fn listen(
         }
         return None;
     }
-    if !radio::TURNAROUND_IN_ANSWER {
+    let cleared = if let Some(cleared) = cleared_in_answer {
+        cleared
+    } else {
         // TIMER1 is re-armed only once its compare started the answer.
-        radio.wait_switched();
-        radio.set_turnaround(Turnaround::None);
+        if !radio.wait_switched() {
+            // The answer did not start: the request goes unanswered.
+            count(&LATE_CONNECT_DECISIONS);
+            radio.disable();
+            return None;
+        }
+        radio.set_turnaround_before_end(Turnaround::None)
+    };
+    if cleared {
+        // By the radio's state: the answer may have ended, and its events
+        // been cleared by `wait_switched`, before.
+        radio.wait_stopped();
+    } else {
+        // The answer went out whole, and a second one may have started:
+        // stopped, it fails its CRC.
+        radio.disable();
     }
-    // By the radio's state: the answer may have ended, and its events been
-    // cleared by `wait_switched`, before.
-    radio.wait_stopped();
     request.map(|accepted| (accepted, end))
 }
 
@@ -952,8 +1011,14 @@ fn listen_coded(
     // SAFETY: `buffer` is borrowed for this event; every path out waits
     // until the radio is disabled.
     unsafe { radio.set_buffer(buffer) }
-    radio.wait_switched();
-    radio.set_turnaround(Turnaround::None);
+    // A turnaround cleared only after a request ended may have started a
+    // second reception, which would take the answer's buffer: the listen is
+    // given up, as one that did not start.
+    if !radio.wait_switched() || !radio.set_turnaround_before_end(Turnaround::None) {
+        count(&LATE_STARTS);
+        radio.disable();
+        return None;
+    }
     radio.clear_address();
     let deadline = clock.end_time().after(Micros(listen_us(phy)));
     clock.expire_at(deadline);
@@ -975,7 +1040,8 @@ fn listen_coded(
     // SAFETY: the radio only reads the answer, which lives until the event
     // returns; no turnaround is armed, so no reception follows it.
     unsafe { radio.set_send_buffer(answer.as_bytes()) }
-    if !arm(radio, clock, end.after(Micros(phy.response_offset_us(received)))) {
+    let txen = end.after(Micros(phy.response_offset_us(received)));
+    if !arm(radio, clock, txen) {
         count(&LATE_CONNECT_DECISIONS);
         return None;
     }
@@ -990,7 +1056,11 @@ fn listen_coded(
         radio.disable();
         return None;
     };
-    clock.wait_started();
+    if !start_came(radio, clock, txen) {
+        // The answer did not go out: the request goes unanswered.
+        count(&LATE_CONNECT_DECISIONS);
+        return None;
+    }
     radio.wait_stopped();
     Some((accepted, end.before(Micros(chip::rx_chain_ns(received).div_ceil(1000)))))
 }

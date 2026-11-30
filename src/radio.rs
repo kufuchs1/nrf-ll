@@ -479,6 +479,10 @@ impl<'peripherals> Radio<'peripherals> {
     /// Stops sending or receiving and waits until the radio is disabled.
     /// The radio then points at no buffer a reception may take, until it is
     /// given one again.
+    ///
+    /// It also cleans up after a start or a turnaround that came too late:
+    /// the turnaround goes, TIMER1 stops, and a radio that a stale
+    /// turnaround enabled is disabled again.
     #[inline]
     pub fn disable(&mut self) {
         // The turnaround goes first: on the nRF51 the disabled event that
@@ -488,7 +492,13 @@ impl<'peripherals> Radio<'peripherals> {
         if REGS.state().read().state() != State::Disabled {
             REGS.events_disabled().write_value(0);
             REGS.tasks_disable().write_value(1);
-            Self::sleep_on(|w| w.set_disabled(true), || self.is_disabled());
+            // By the state as well: a radio that became disabled on its own
+            // between the state's read and the event's clearing reports no
+            // second DISABLED.
+            Self::sleep_on(
+                |w| w.set_disabled(true),
+                || self.is_disabled() || REGS.state().read().state() == State::Disabled,
+            );
         }
         REGS.events_disabled().write_value(0);
         // Not in `wait_disabled` or `wait_stopped`: on the nRF52 chips a
@@ -811,6 +821,30 @@ impl<'peripherals> Radio<'peripherals> {
         switch::arm(self, turnaround);
     }
 
+    /// Sets what the radio does after the packet under way, and tells
+    /// whether that came in time: before the packet's END on the nRF52
+    /// chips, where TIMER1 starts at it, before its DISABLED on the nRF51,
+    /// where the shortcut acts at it. Call it with that event of the packet
+    /// before cleared, as [`Self::wait_end`] and [`Self::wait_switched`]
+    /// leave it.
+    ///
+    /// A turnaround set too late never starts, and the one it replaced may
+    /// have: a CPU held up, by a flash operation, say, past the packet under
+    /// way. The caller then disables the radio and handles the packet that
+    /// the turnaround was for as missed. Zephyr's software switch has the
+    /// same constraint: its radio ISR must set the switch before the packet
+    /// ends (`radio_switch_complete_and_*` in `radio.c`).
+    ///
+    /// # Panics
+    ///
+    /// As for [`Self::set_turnaround`].
+    #[inline]
+    #[must_use = "a late turnaround leaves the radio to be disabled"]
+    pub fn set_turnaround_before_end(&mut self, turnaround: Turnaround) -> bool {
+        self.set_turnaround(turnaround);
+        switch::armed_in_time()
+    }
+
     /// Sets the transmit power of the following packets in dBm, one of the
     /// levels the radio supports.
     #[inline]
@@ -825,6 +859,21 @@ impl<'peripherals> Radio<'peripherals> {
         sleep::until(ready);
         REGS.intenclr().write(events);
         interrupt::RADIO.unpend();
+    }
+
+    /// Sleeps until `ready` holds, woken by the radio events in `events`, or
+    /// until `us` microseconds passed on the RTC. Returns whether `ready`
+    /// held. Only the nRF51's turnaround waits on a radio event this way.
+    #[cfg(feature = "nrf51")]
+    fn sleep_within<Ready>(us: u32, events: impl Fn(&mut Int), ready: Ready) -> bool
+    where
+        Ready: FnMut() -> bool,
+    {
+        REGS.intenset().write(&events);
+        let held = sleep::until_within(us, ready);
+        REGS.intenclr().write(events);
+        interrupt::RADIO.unpend();
+        held
     }
 
     /// The radio's state as the STATE register holds it, for the log.
@@ -896,9 +945,18 @@ impl<'peripherals> Radio<'peripherals> {
 
     /// Sleeps until the turnaround set before the last packet END enabled the
     /// radio again, and clears the disabled event of that packet. Set the
-    /// next turnaround only after this, or it replaces the pending one.
+    /// next turnaround only after this, or it replaces the pending one. Call
+    /// it once that packet ended.
+    ///
+    /// Returns whether the turnaround came. It is armed before the END it
+    /// follows ([`Self::set_turnaround_before_end`]), so it does; the wait is
+    /// bounded on the RTC all the same, about twice the interframe space, so
+    /// that a turnaround that does not come cannot hold the link layer
+    /// forever. The caller then disables the radio and handles the packet
+    /// the turnaround was for as missed.
     #[inline]
-    pub fn wait_switched(&mut self) { switch::wait(); }
+    #[must_use = "a turnaround that did not come leaves the radio to be disabled"]
+    pub fn wait_switched(&mut self) -> bool { switch::wait() }
 
     /// Polls until the transmission the turnaround enabled has started and so
     /// latched its packet pointer ([`Self::tx_started`]), at most `polls`

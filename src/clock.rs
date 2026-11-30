@@ -124,6 +124,15 @@ const RTC_MIN_TICKS: u32 = 2;
 /// Accuracy of the RC oscillator in ppm, which [`calibrate_rc`] keeps it
 /// within.
 pub const RC_PPM: u32 = 500;
+/// Time past a radio start on TIMER0's compare after which
+/// [`Clock::wait_started`] gives up on it: far beyond any wake latency, a
+/// backstop for a compare that was armed after its time without the check
+/// after the arming noticing.
+const START_GRACE_US: Micros = Micros(200);
+// The grace outlasts a wake's latency, and a start it gives up on costs the
+// radio less than its setup.
+const _: () =
+    assert!(START_GRACE_US.0 >= 100 && START_GRACE_US.0 < SETUP_US, "the grace of a radio start is out of proportion");
 /// Time from the TIMER0 restart until the time slept for: how early the
 /// clock's sleep returns, for the caller to program a radio start.
 pub const SETUP_US: u32 = 300;
@@ -847,8 +856,7 @@ impl<'peripherals> Clock<'peripherals> {
         self.cancel_start();
         REGS.cc(CC_START).write_value(at.since(self.base).0);
         REGS.events_compare(CC_START).write_value(0);
-        let Some(ahead) = at.ahead_of(self.now()) else { return false };
-        if ahead < lead {
+        if armed_ahead(at, self.now(), lead).is_none() {
             return false;
         }
         PPI.chenset().write(|w| w.set_ch(channel, true));
@@ -861,12 +869,23 @@ impl<'peripherals> Clock<'peripherals> {
 
     /// Starts the radio through `channel` at `at`. Returns how long before
     /// `at` the start was programmed, or `None` if `at` is not in the future.
+    ///
+    /// A compare written with a time the counter has passed fires only once
+    /// the counter wraps, 71 minutes later, and the radio would never start.
+    /// So the counter is read after the compare is armed, as Zephyr's
+    /// `radio_tmr_start_us` captures the timer after setting its compare:
+    /// a start that is still ahead then fires, and one that is not is
+    /// reported as missed, also when the compare came between the two and
+    /// started the radio, which the caller then disables. Zephyr aborts an
+    /// event whose start passed in its prepare (`lll_preempt_calc`, then
+    /// `radio_disable` and `lll_isr_abort`); the callers here handle it as
+    /// that event's packet missed.
     fn start_at(&mut self, at: At, channel: usize) -> Option<Micros> {
         self.cancel_start();
         REGS.cc(CC_START).write_value(at.since(self.base).0);
         REGS.events_compare(CC_START).write_value(0);
         PPI.chenset().write(|w| w.set_ch(channel, true));
-        at.ahead_of(self.now())
+        armed_ahead(at, self.now(), Micros::ZERO)
     }
 
     /// Disarms the deadline of a wait that the TIMER0 compare wakes.
@@ -901,14 +920,29 @@ impl<'peripherals> Clock<'peripherals> {
         CLOCK.intenclr().write(|w| w.set_hfclkstarted(true));
     }
 
-    /// Sleeps until the timer started the radio for a reception or a
-    /// transmission, which frees its compare for a deadline.
+    /// Sleeps until the timer started the radio at `at` for a reception or
+    /// a transmission, which frees its compare for a deadline. Returns
+    /// whether it did.
+    ///
+    /// The start was checked to be ahead once armed, so its compare comes.
+    /// The wait is bounded all the same, on the RTC, [`START_GRACE_US`]
+    /// past `at`: a compare that does not fire, for whatever reason, would
+    /// otherwise hold the link layer forever. A start that did not come is
+    /// cancelled, and the caller disables the radio and handles it as the
+    /// packet missed.
     #[inline]
-    pub fn wait_started(&mut self) {
+    #[must_use = "a start that did not come leaves the radio to be disabled"]
+    pub(crate) fn wait_started(&mut self, at: At) -> bool {
+        let ahead = at.ahead_of(self.now()).unwrap_or(Micros::ZERO);
         REGS.intenset().write(|w| w.set_compare(CC_START, true));
-        sleep::until(|| REGS.events_compare(CC_START).read() != 0);
+        let started =
+            sleep::until_within(ahead.saturating_add(START_GRACE_US).0, || REGS.events_compare(CC_START).read() != 0);
         REGS.intenclr().write(|w| w.set_compare(CC_START, true));
         self.cancel_start();
+        if !started {
+            warn!("radio start on the timer did not come");
+        }
+        started
     }
 
     /// Sets up the timer, the RTC and the PPI channels of `ppi`, and takes
@@ -1120,6 +1154,19 @@ fn crystal_running() -> bool { CLOCK.events_hfclkstarted().read() != 0 }
 /// Whether a wrapping difference is a positive time.
 const fn is_ahead(difference: u32) -> bool { difference > 0 && difference < u32::MAX.wrapping_shr(1) }
 
+/// How far ahead of `now` a compare at `at` is, if at least `lead`: `now`
+/// is read after the compare was written, so a compare that is not ahead
+/// then passed before it was armed, or right after, and never fires until
+/// the counter wraps. Instants compare through their wrapping difference,
+/// so a start just before the wrap of the 32-bit clock and a reading just
+/// after it still tell a start in the past.
+const fn armed_ahead(at: At, now: At, lead: Micros) -> Option<Micros> {
+    match at.ahead_of(now) {
+        Some(ahead) if ahead.0 >= lead.0 => Some(ahead),
+        Some(_) | None => None,
+    }
+}
+
 /// Drops one user of the high frequency crystal and stops it after the last.
 fn release_crystal() {
     CRYSTAL_USERS.lock(|users| {
@@ -1163,3 +1210,32 @@ const fn ticks_to_us(ticks: u32) -> Micros {
 
 /// Whole RTC ticks in `time`.
 const fn us_to_ticks(time: Micros) -> u32 { u64::from(time.0).wrapping_shl(9).strict_div(15_625).saturating_cast() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_compare_at_or_before_the_counter_read_after_arming_it_is_missed() {
+        let now = At(1_000);
+        assert_eq!(armed_ahead(At(1_001), now, Micros::ZERO), Some(Micros(1)));
+        // At the counter: the compare may have come before it was armed.
+        assert_eq!(armed_ahead(now, now, Micros::ZERO), None);
+        assert_eq!(armed_ahead(At(999), now, Micros::ZERO), None);
+        // A lead asks for more room.
+        assert_eq!(armed_ahead(At(1_005), now, Micros(5)), Some(Micros(5)));
+        assert_eq!(armed_ahead(At(1_004), now, Micros(5)), None);
+    }
+
+    #[test]
+    fn a_compare_in_the_past_is_told_across_the_wrap_of_the_clock() {
+        // The start just before the wrap, the reading just after it.
+        assert_eq!(armed_ahead(At(0xFFFF_FFFD), At(3), Micros::ZERO), None);
+        // The start just after the wrap, the reading just before it.
+        assert_eq!(armed_ahead(At(3), At(0xFFFF_FFFD), Micros::ZERO), Some(Micros(6)));
+        // Half the clock's range or more ahead counts as passed: the compare
+        // would fire only after the counter wrapped.
+        assert_eq!(armed_ahead(At(0x8000_0000), At(0), Micros::ZERO), None);
+        assert_eq!(armed_ahead(At(0x7FFF_FFFE), At(0), Micros::ZERO), Some(Micros(0x7FFF_FFFE)));
+    }
+}
