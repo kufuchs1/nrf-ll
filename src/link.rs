@@ -1880,7 +1880,12 @@ impl<'shared> Link<'shared> {
     /// The peer's privacy mode is network privacy until
     /// [`Self::set_privacy_mode`] changes it. Adding a listed peer again with
     /// the same keys succeeds and changes nothing, its privacy mode included
-    /// (Core, Vol 4, Part E, 7.8.38).
+    /// (Core, Vol 4, Part E, 7.8.38). Advertising from a private address
+    /// that started before a local key was listed sends from our identity;
+    /// it moves to a private address made with `local_irk` here, and with
+    /// the feature `directed-advertising` directed advertising also to a new
+    /// target (Core, Vol 6, Part B, 6.2.2), so that the target does not tie
+    /// the private address to our identity.
     ///
     /// # Errors
     ///
@@ -1891,6 +1896,23 @@ impl<'shared> Link<'shared> {
     /// [`Error::Full`] if the list is full.
     #[inline]
     pub fn add_peer(&self, identity: Peer, peer_irk: [u8; 16], local_irk: [u8; 16]) -> Result<(), Error> {
+        self.add_peer_with(identity, peer_irk, local_irk, Instant::now, made_private_address)
+    }
+
+    /// [`Self::add_peer`], with `now` reading the time and `make` making a
+    /// resolvable private address with a key, each only when needed.
+    fn add_peer_with<Now, Make>(
+        self,
+        identity: Peer,
+        peer_irk: [u8; 16],
+        local_irk: [u8; 16],
+        now: Now,
+        mut make: Make,
+    ) -> Result<(), Error>
+    where
+        Now: FnOnce() -> Instant,
+        Make: FnMut([u8; 16]) -> Peer,
+    {
         self.check_resolving_change()?;
         match self.shared.state.lock(|state| state.adv.resolving.duplicate(identity, peer_irk, local_irk)) {
             Some(true) => return Ok(()),
@@ -1905,11 +1927,43 @@ impl<'shared> Link<'shared> {
                 .shared
                 .state
                 .lock(|state| state.adv_enabled && state.adv.private && state.adv.own == state.adv.address);
-        let own = needs_address.then(|| self.shared.own_address(Some(local_irk)));
+        let own = needs_address.then(|| self.shared.own_address_with(Some(local_irk), now, &mut make));
+        // The new target comes outside the critical section, as in
+        // `Self::advertise`, with the peer's key as the list holds it once
+        // this call added it.
+        #[cfg(feature = "directed-advertising")]
+        let renewed = if own.is_some() {
+            self.shared
+                .state
+                .lock(|state| {
+                    let adv = &state.adv;
+                    adv.kind.is_directed().then_some((adv.private, adv.kind, adv.peer))
+                })
+                .map(|settings| {
+                    let (_, _, peer) = settings;
+                    let target = if peer != identity {
+                        self.shared.directed_target_by(settings, &mut make)
+                    } else if peer_irk == [0; 16] {
+                        peer
+                    } else {
+                        make(peer_irk)
+                    };
+                    (settings, target)
+                })
+        } else {
+            None
+        };
         let added = self.shared.state.lock(|state| {
             // Advertising that started before the key arrived moves to a
-            // private address now.
+            // private address now, together with its target, unless
+            // `Self::advertise` replaced the settings it was made for.
             if let Some(address) = own {
+                #[cfg(feature = "directed-advertising")]
+                if let Some((settings, target)) = renewed
+                    && settings == (state.adv.private, state.adv.kind, state.adv.peer)
+                {
+                    state.adv.set_target(target);
+                }
                 state.adv.set_own(address);
             }
             state.adv.resolving.add_keys(identity, peer_irk, local_irk)
@@ -1936,7 +1990,9 @@ impl<'shared> Link<'shared> {
     /// made here, and renewed while the advertising runs
     /// together with our own private address when the private address
     /// timeout expires, or at that timeout while our address on air is the
-    /// identity (Core, Vol 6, Part B, 6.1).
+    /// identity (Core, Vol 6, Part B, 6.1), or when [`Self::add_peer`]
+    /// brings the local key that moves it from our identity to a private
+    /// address.
     ///
     /// # Errors
     ///

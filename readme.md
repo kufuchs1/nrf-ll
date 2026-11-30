@@ -278,7 +278,9 @@ The link layer's security does not depend on the host, and the transport keeps i
   without one the identity address goes on air. Where they name no listed peer, as TrouBLE's zero address does,
   undirected advertising takes the first local key in the list rather than the identity address, a deliberate deviation
   for hosts that give every peer the same key. Advertising whose local key the host removes moves to the identity
-  address, or keeps its last private address where it has no identity address to move to. A peer added again with the same keys keeps its entry and privacy mode; with other keys, or with another
+  address, or keeps its last private address where it has no identity address to move to; advertising that went on air
+  from the identity for want of a local key moves to a private address once a peer brings one, directed advertising
+  together with a new target. A peer added again with the same keys keeps its entry and privacy mode; with other keys, or with another
   peer's identity resolving key, it is refused with Invalid HCI Command Parameters (0x12). Any public or static random
   identity is listed, the zero public address included, which TrouBLE lists with only the local key before any bond
   exists (Core, Vol 4, Part E, 7.8.38; as Zephyr). Removing a peer the list does not hold answers Unknown Connection
