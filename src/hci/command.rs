@@ -19,7 +19,16 @@ use crate::{
     advertiser::{Kind, privacy::RESOLVING_LIST_SIZE},
     connection::{FEATURES, VERSION},
     crypto,
-    link::{ACCEPT_LIST_SIZE, ACL_MAX, ACL_OUT_BUFFERS, AdvParams, Error as LinkError, LENGTH_MAX, ParamRange},
+    link::{
+        ACCEPT_LIST_SIZE,
+        ACL_MAX,
+        ACL_OUT_BUFFERS,
+        ADV_INTERVAL_MAX,
+        AdvParams,
+        Error as LinkError,
+        LENGTH_MAX,
+        ParamRange,
+    },
     pdu::{IdentityAddress, Peer},
     rng,
 };
@@ -88,7 +97,9 @@ const LE_READ_REMOTE_FEATURES: u16 = 0x2016;
 const LE_ENCRYPT: u16 = 0x2017;
 /// LE Rand.
 const LE_RAND: u16 = 0x2018;
-/// LE Enable Encryption, which only a central sends.
+/// LE Enable Encryption, which only a central sends: unknown here, as to a
+/// Zephyr controller built without the central role, but answered with
+/// Command Status as Zephyr answers an unknown command (`hci.c`).
 const LE_ENABLE_ENCRYPTION: u16 = 0x2019;
 /// LE Long Term Key Request Reply.
 const LE_LTK_REPLY: u16 = 0x201A;
@@ -314,7 +325,11 @@ impl Hci<'_> {
                 let private = own_private(params.u8()?)?;
                 let peer = params.peer()?;
                 let (channel_map, filter_policy) = (params.u8()?, params.u8()?);
-                if !kind.is_high_duty() && interval_min > interval_max {
+                // Parameters out of range are refused here, not first at the
+                // enable, as in Zephyr's `le_set_adv_param` (`hci.c`; Core,
+                // Vol 4, Part E, 7.8.5). The maximum is not kept: advertising
+                // runs at the minimum.
+                if !kind.is_high_duty() && (interval_min > interval_max || interval_max > ADV_INTERVAL_MAX) {
                     return Err(INVALID_PARAMETERS);
                 }
                 let adv = AdvParams::new(kind)
@@ -323,6 +338,9 @@ impl Hci<'_> {
                     .filter_policy(filter_policy)
                     .peer(peer)
                     .private(private);
+                if !adv.is_valid() {
+                    return Err(INVALID_PARAMETERS);
+                }
                 self.state.lock(|state| {
                     if state.adv_enabled {
                         return Err(DISALLOWED);
@@ -531,8 +549,6 @@ impl Hci<'_> {
                 rng::fill(&mut random);
                 Ok(with_status(opcode, &random))
             },
-            // Only a central starts the encryption.
-            LE_ENABLE_ENCRYPTION => Err(DISALLOWED),
             LE_LTK_REPLY => {
                 let handle = params.u16()?;
                 let epoch = match self.epoch(handle) {
@@ -621,7 +637,18 @@ impl Hci<'_> {
             },
             LE_REMOVE_RESOLVING_LIST => {
                 let peer = params.peer()?;
-                Ok(done(opcode, status_of(self.link.remove_peer(peer))))
+                // A peer the resolving list does not hold is an unknown
+                // identifier (Core, Vol 4, Part E, 7.8.39), as in Zephyr's
+                // `ll_rl_remove` (`ull_filter.c`).
+                let result = self.link.remove_peer(peer).map_err(|error| match error {
+                    LinkError::Invalid => LinkError::Gone,
+                    other @ (LinkError::Disallowed
+                    | LinkError::Full
+                    | LinkError::Gone
+                    | LinkError::Unsupported
+                    | LinkError::UnsupportedRemote) => other,
+                });
+                Ok(done(opcode, status_of(result)))
             },
             LE_CLEAR_RESOLVING_LIST => Ok(done(opcode, status_of(self.link.clear_peers()))),
             LE_READ_RESOLVING_LIST_SIZE => Ok(with_status(opcode, &[RESOLVING_LIST_SIZE.saturating_cast()])),
@@ -840,7 +867,7 @@ impl Hci<'_> {
         let handle = params.u8()?;
         let properties = params.u16()?;
         let [min_low, min_mid, min_high] = params.array::<3>()?;
-        let _interval_max = params.array::<3>()?;
+        let [max_low, max_mid, max_high] = params.array::<3>()?;
         let channel_map = params.u8()?;
         let private = own_private(params.u8()?)?;
         let peer = params.peer()?;
@@ -856,13 +883,20 @@ impl Hci<'_> {
             DIRECTED => Kind::DirectedLowDuty,
             _ => return Err(UNSUPPORTED),
         };
-        // The link layer's intervals end at 10.24 s.
-        if min_high != 0 {
+        // Advertising runs at the minimum, and the link layer's intervals
+        // end at 10.24 s: a range that does not reach them is unsupported
+        // (Core, Vol 4, Part E, 7.8.53), and so is a reversed one, as in
+        // Zephyr's `le_set_ext_adv_param` (`hci.c`). Zephyr also refuses a
+        // maximum beyond its own; the specification takes any range that
+        // overlaps.
+        let interval_min = u32::from_le_bytes([min_low, min_mid, min_high, 0]);
+        let interval_max = u32::from_le_bytes([max_low, max_mid, max_high, 0]);
+        if interval_min > interval_max || interval_min > u32::from(ADV_INTERVAL_MAX) {
             return Err(UNSUPPORTED);
         }
         let adv = with_primary(
             AdvParams::new(kind)
-                .interval(u16::from_le_bytes([min_low, min_mid]))
+                .interval(interval_min.saturating_cast())
                 .channel_map(channel_map)
                 .filter_policy(filter_policy)
                 .peer(peer)
@@ -870,6 +904,12 @@ impl Hci<'_> {
                 .secondary_phy(phy(secondary)?),
             primary,
         )?;
+        // The rest is checked here, not first at the enable: the interval's
+        // minimum, the channels, the filter policy, and the PHYs this chip
+        // has (LE 2M neither on the primary channels nor on the nRF51).
+        if !adv.is_valid() {
+            return Err(INVALID_PARAMETERS);
+        }
         self.state.lock(|state| {
             if state.set.is_some_and(|set| set != handle) {
                 return Err(MEMORY_FULL);

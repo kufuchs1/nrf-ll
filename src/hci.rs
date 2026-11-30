@@ -106,6 +106,21 @@ const ACL_HEADER_LEN: usize = 4;
 /// [`ACL_MAX`] octets.
 const PACKET_MAX: usize =
     if EVENT_MAX > ACL_HEADER_LEN.strict_add(ACL_MAX) { EVENT_MAX } else { ACL_HEADER_LEN.strict_add(ACL_MAX) };
+/// Largest command the controller takes: LE Set Extended Advertising Data
+/// with an opcode and length (3), its fixed parameters (4) and 251 octets
+/// (Core, Vol 4, Part E, 7.8.54), which Zephyr's controller takes whole
+/// (`hci.c` `le_set_ext_adv_data`). Every other command fits in
+/// [`PACKET_MAX`].
+#[cfg(feature = "extended-advertising")]
+const COMMAND_MAX: usize = 3 + 4 + 251;
+/// Largest packet from the host: a command, or an ACL header with
+/// [`ACL_MAX`] octets.
+#[cfg(feature = "extended-advertising")]
+const WRITE_MAX: usize = if COMMAND_MAX > PACKET_MAX { COMMAND_MAX } else { PACKET_MAX };
+/// Largest packet from the host: every command fits in [`PACKET_MAX`]
+/// without extended advertising.
+#[cfg(not(feature = "extended-advertising"))]
+const WRITE_MAX: usize = PACKET_MAX;
 /// The connection handle in the first two octets of an ACL packet.
 const HANDLE_MASK: u16 = 0x0FFF;
 /// Highest connection handle (Core, Vol 4, Part E, 5.4.2).
@@ -143,6 +158,8 @@ const MASK_DISCONNECTION: u64 = 1 << 4;
 const MASK_ENCRYPTION_CHANGE: u64 = 1 << 7;
 /// Event mask: Read Remote Version Information Complete.
 const MASK_REMOTE_VERSION: u64 = 1 << 11;
+/// Event mask: Data Buffer Overflow.
+const MASK_DATA_BUFFER_OVERFLOW: u64 = 1 << 25;
 /// Event mask: Encryption Key Refresh Complete.
 const MASK_KEY_REFRESH: u64 = 1 << 47;
 /// Event mask: LE Meta event.
@@ -244,9 +261,9 @@ struct Current {
     /// The key generations whose encryption events the host received: data
     /// of a later generation waits for its event.
     keys:     u32,
-    /// Whether the host learned of the link. A link that ended before its
-    /// connection event was read, or whose connection complete event the
-    /// host masked, is never reported, nor its data and its end.
+    /// Whether the host learned of the link. A link whose connection
+    /// complete event the host masked is never reported, nor its data and
+    /// its end.
     reported: bool,
 }
 
@@ -403,9 +420,14 @@ impl<'shared> Hci<'shared> {
 
     /// A central connected: the link gets the next handle, and the host the
     /// connection complete event, and with extended advertising the set's
-    /// end. A link that already ended is not reported.
+    /// end. A link that ended before this event was read is reported all
+    /// the same, and its end after it: the host learns that advertising
+    /// stopped only from these events (Core, Vol 4, Part E, 7.7.65.1 and
+    /// 7.8.9), as Zephyr's controller builds its connection complete event
+    /// from the connection's node rather than from the live link (`hci.c`
+    /// `le_conn_complete`).
     fn connected(&self, epoch: Epoch) -> Option<Packet> {
-        let found = self.link.info().filter(|info| info.epoch == epoch);
+        let found = self.link.info_of(epoch);
         let acked = self.link.acked();
         let (masks, handle) = self.state.lock(|state| {
             let handle = state.next_handle;
@@ -637,7 +659,10 @@ impl<'shared> Hci<'shared> {
         if let Some(extra) = self.state.lock(|state| state.extra.take()) {
             return Some(Output::Event(extra));
         }
-        if self.state.lock(|state| mem::take(&mut state.overflow)) {
+        // A masked overflow is forgotten all the same, as in Zephyr's
+        // `data_buf_overflow` (`hci.c`).
+        if self.state.lock(|state| mem::take(&mut state.overflow) && state.masks.page1 & MASK_DATA_BUFFER_OVERFLOW != 0)
+        {
             return Some(Output::Event(event::buffer_overflow()));
         }
         if let Some(packet) = self.completed() {
@@ -736,8 +761,8 @@ impl Transport for Hci<'_> {
     {
         // The packet is copied before the future starts, so the future does
         // not hold the host's packet.
-        let mut bytes = [0_u8; PACKET_MAX];
-        let size = tx.size().min(PACKET_MAX);
+        let mut bytes = [0_u8; WRITE_MAX];
+        let size = tx.size().min(WRITE_MAX);
         if let Some(mut writer) = bytes.get_mut(..size) {
             // A packet longer than any the controller takes is cut: its
             // length field then names more than it holds, and it is dropped.

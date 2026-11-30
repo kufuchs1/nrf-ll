@@ -100,7 +100,7 @@ impl ResolvingList {
     /// [`Self::set_mode`] changes it. Returns false if the list is full.
     #[inline]
     pub fn add_keys(&mut self, identity: Peer, irk: [u8; 16], local: [u8; 16]) -> bool {
-        self.remove(identity);
+        _ = self.remove(identity);
         let Some(slot) = self.entries.iter_mut().find(|slot| slot.is_none()) else { return false };
         *slot = Some(ResolvingEntry { peer: identity, irk, local, device: false });
         true
@@ -204,14 +204,17 @@ impl ResolvingList {
             .map(|entry| entry.irk)
     }
 
-    /// Removes `identity`.
+    /// Removes `identity`; false if the list does not hold it.
     #[inline]
-    pub fn remove(&mut self, identity: Peer) {
+    pub fn remove(&mut self, identity: Peer) -> bool {
+        let mut found = false;
         for slot in &mut self.entries {
             if slot.is_some_and(|entry| entry.peer == identity) {
                 Self::forget(slot);
+                found = true;
             }
         }
+        found
     }
 
     /// Changes the privacy mode of an existing identity.

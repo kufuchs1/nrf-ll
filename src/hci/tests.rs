@@ -6,8 +6,9 @@ extern crate alloc;
 
 use super::*;
 use crate::{
+    advertiser::Kind as AdvType,
     connection::FEATURES,
-    link::{ACL_IN_BUFFERS, ACL_OUT_BUFFERS, ConnectionParams, LtkAnswer, ParamRange},
+    link::{ACL_IN_BUFFERS, ACL_OUT_BUFFERS, ConnectionParams, LtkAnswer, OnAir, ParamRange},
     pdu::{Llid, Peer},
 };
 use alloc::{sync::Arc, task::Wake};
@@ -18,10 +19,13 @@ use bt_hci::{
         controller_baseband::{Reset, SetEventMask, SetEventMaskPage2},
         info::{ReadBdAddr, ReadLocalSupportedCmds},
         le::{
+            LeAddDeviceToResolvingList,
             LeConnUpdate,
+            LeEnableEncryption,
             LeLongTermKeyRequestReply,
             LeReadBufferSize,
             LeReadLocalSupportedFeatures,
+            LeRemoveDeviceFromResolvingList,
             LeSetAdvEnable,
             LeSetEventMask,
             LeSetScanEnable,
@@ -41,12 +45,18 @@ use bt_hci::{
         Status,
     },
 };
+#[cfg(feature = "extended-advertising")]
+use bt_hci::{
+    cmd::le::LeSetExtAdvData,
+    param::{AdvHandle, Operation},
+};
 #[cfg(not(feature = "extended-advertising"))]
 use bt_hci::{
     cmd::le::{LeSetAdvData, LeSetAdvParams, LeSetRandomAddr},
     param::{AdvChannelMap, AdvFilterPolicy, AdvKind},
 };
 use core::{
+    cell::Cell,
     future::Future,
     pin::pin,
     sync::atomic::{AtomicUsize, Ordering},
@@ -169,6 +179,16 @@ fn read(hci: &Hci<'_>) -> Option<Read> {
     }
 }
 
+/// The status of the Command Complete event that answers the command of
+/// `opcode` with the raw `params`, `None` without one.
+fn raw_status(hci: &Hci<'_>, opcode: u16, params: &[u8]) -> Option<u8> {
+    let response = poll_once(hci.command(opcode, params))??;
+    match *response.bytes() {
+        [0x0E, _, 1, low, high, status, ..] if u16::from_le_bytes([low, high]) == opcode => Some(status),
+        _ => None,
+    }
+}
+
 /// The status of `command`, `None` without a response for it.
 fn status_of<C>(hci: &Hci<'_>, command: &C) -> Option<u8>
 where
@@ -259,6 +279,9 @@ fn central_and_observer_commands_are_unknown() {
     let shared = Shared::new();
     let hci = Hci::new(&shared);
     assert_eq!(status_of(&hci, &LeSetScanEnable::new(true, false)), Some(UNKNOWN_COMMAND));
+    // LE Enable Encryption, which only a central sends, with Command Status.
+    let start = LeEnableEncryption::new(ConnHandle::new(0), [0; 8], 0, [0; 16]);
+    assert_eq!(status_of(&hci, &start), Some(UNKNOWN_COMMAND));
 }
 
 #[test]
@@ -370,6 +393,29 @@ fn data_waiting_for_a_key_never_holds_up_the_end_of_its_link() {
 }
 
 #[test]
+fn a_link_that_ended_before_its_start_was_read_is_still_reported_and_its_end() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    let le = LeEventMask::new().enable_le_enhanced_conn_complete_v1(true).enable_le_adv_set_terminated(true);
+    assert_eq!(status_of(&hci, &LeSetEventMask::new(le)), Some(SUCCESS));
+    #[cfg(feature = "extended-advertising")]
+    hci.state.lock(|state| state.set = Some(3));
+    // The link ends, by a supervision timeout, before the host read its
+    // start: the host still learns that advertising stopped, then of the
+    // end.
+    connect(&shared);
+    shared.set_connected(false);
+    assert!(shared.try_push_event(Event::Disconnected(0x08)));
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    #[cfg(feature = "extended-advertising")]
+    assert_eq!(event_head(&hci), Some((0x3E, [0x12, SUCCESS, 3, 0])));
+    assert_eq!(event_head(&hci), Some((0x05, [0, 0, 0, 0x08])));
+    assert_eq!(read(&hci), None);
+    let key = LeLongTermKeyRequestReply::new(ConnHandle::new(0), [1; 16]);
+    assert_eq!(status_of(&hci, &key), Some(UNKNOWN_CONNECTION));
+}
+
+#[test]
 fn encryption_change_stays_v1_with_v2_unmasked_as_trouble_handles_v1_alone() {
     let shared = Shared::new();
     let hci = initialised(&shared);
@@ -433,6 +479,108 @@ fn legacy_advertising_commands_are_disallowed_beside_extended_ones_but_disabling
     assert_eq!(status_of(&hci, &LeSetAdvEnable::new(true)), Some(DISALLOWED));
 }
 
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn extended_advertising_data_is_taken_whole_up_to_its_largest_command() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    hci.state.lock(|state| state.set = Some(0));
+    let data = [0xA5; 251];
+    let set = |len: usize| {
+        LeSetExtAdvData::new(AdvHandle::new(0), Operation::Complete, false, data.get(..len).unwrap_or_default())
+    };
+    // As much as the controller announces, whether or not ACL packets
+    // are as long; more does not fit the set.
+    assert_eq!(status_of(&hci, &set(66)), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &set(DATA_MAX)), Some(SUCCESS));
+    assert_eq!(hci.state.lock(|state| state.adv_data.len), DATA_MAX);
+    assert_eq!(status_of(&hci, &set(DATA_MAX + 1)), Some(MEMORY_FULL));
+    assert_eq!(status_of(&hci, &set(251)), Some(MEMORY_FULL));
+}
+
+#[test]
+fn the_zero_identity_with_only_a_local_key_gives_advertising_a_private_address() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    // `TrouBLE`'s entry before any bond: the zero public identity, no peer
+    // key, the local key.
+    let local = [0x5A; 16];
+    let entry = LeAddDeviceToResolvingList::new(AddrKind::PUBLIC, BdAddr::new([0; 6]), [0; 16], local);
+    assert_eq!(status_of(&hci, &entry), Some(SUCCESS));
+    // A random address that is not static is no identity.
+    let rpa = LeAddDeviceToResolvingList::new(AddrKind::RANDOM, BdAddr::new(CENTRAL_RPA), [1; 16], local);
+    assert_eq!(status_of(&hci, &rpa), Some(INVALID_PARAMETERS));
+    // A peer the list does not hold is unknown to its removal.
+    let unknown = LeRemoveDeviceFromResolvingList::new(AddrKind::PUBLIC, BdAddr::new(CENTRAL.address));
+    assert_eq!(status_of(&hci, &unknown), Some(UNKNOWN_CONNECTION));
+    // Undirected advertising from a private address to the zero public
+    // peer, as `TrouBLE` asks for it, makes its address with that key.
+    let link = Link::new(&shared);
+    assert_eq!(link.set_identity([1, 2, 3, 4, 5, 0xC6]), Ok(()));
+    let params = AdvParams::new(AdvType::ConnectableUndirected).peer(Peer::new([0; 6], false)).private(true);
+    let used = Cell::new(None);
+    let on_air = |key: Option<[u8; 16]>| {
+        used.set(key);
+        OnAir {
+            own: Peer::new(LOCAL_RPA, true),
+            #[cfg(feature = "directed-advertising")]
+            target: Peer::new([0; 6], false),
+        }
+    };
+    assert_eq!(link.advertise_with(&params, &[], &[], on_air), Ok(()));
+    assert_eq!(used.get(), Some(local));
+}
+
+#[cfg(not(feature = "extended-advertising"))]
+#[test]
+fn legacy_advertising_parameters_out_of_range_are_refused_before_the_enable() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    // Interval minimum and maximum, connectable undirected from the
+    // identity, no peer, the channels and the filter policy.
+    let params = |[min, max]: [u16; 2], channels: u8, filter: u8| {
+        let ([min_low, min_high], [max_low, max_high]) = (min.to_le_bytes(), max.to_le_bytes());
+        [min_low, min_high, max_low, max_high, 0, 1, 0, 0, 0, 0, 0, 0, 0, channels, filter]
+    };
+    assert_eq!(raw_status(&hci, 0x2006, &params([0x30, 0x4000], 7, 0)), Some(SUCCESS));
+    for (intervals, channels, filter) in
+        [([0x1F, 0x30], 7, 0), ([0x30, 0x20], 7, 0), ([0x30, 0x4001], 7, 0), ([0x30, 0x30], 0, 0), ([0x30, 0x30], 7, 4)]
+    {
+        assert_eq!(raw_status(&hci, 0x2006, &params(intervals, channels, filter)), Some(INVALID_PARAMETERS));
+    }
+}
+
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn extended_advertising_parameters_are_checked_before_the_enable() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    // Connectable undirected from the identity, no peer: interval minimum
+    // and maximum, the channels, the primary and the secondary PHY.
+    let params = |[min, max]: [u32; 2], channels: u8, [primary, secondary]: [u8; 2]| {
+        let ([min_low, min_mid, min_high, _], [max_low, max_mid, max_high, _]) = (min.to_le_bytes(), max.to_le_bytes());
+        [
+            0, 1, 0, min_low, min_mid, min_high, max_low, max_mid, max_high, channels, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            primary, 0, secondary, 0, 0,
+        ]
+    };
+    let status = |intervals, channels, phys| raw_status(&hci, 0x2036, &params(intervals, channels, phys));
+    assert_eq!(status([0x30, 0x40], 7, [1, 1]), Some(SUCCESS));
+    // A range that reaches the link layer's is taken, whatever its maximum.
+    assert_eq!(status([0x30, 0x01_0000], 7, [1, 1]), Some(SUCCESS));
+    // A reversed range, or one beyond 10.24 s, is unsupported.
+    assert_eq!(status([0x40, 0x30], 7, [1, 1]), Some(UNSUPPORTED));
+    assert_eq!(status([0x4001, 0x5000], 7, [1, 1]), Some(UNSUPPORTED));
+    // Out of the specification's ranges: no channel, too short an interval.
+    assert_eq!(status([0x30, 0x40], 0, [1, 1]), Some(INVALID_PARAMETERS));
+    assert_eq!(status([0x1F, 0x40], 7, [1, 1]), Some(INVALID_PARAMETERS));
+    // LE 2M is no primary PHY, nor a secondary one on the nRF51.
+    let primary_2m = if cfg!(feature = "coded-phy") { INVALID_PARAMETERS } else { UNSUPPORTED };
+    assert_eq!(status([0x30, 0x40], 7, [2, 1]), Some(primary_2m));
+    let secondary_2m = if cfg!(feature = "nrf51") { INVALID_PARAMETERS } else { SUCCESS };
+    assert_eq!(status([0x30, 0x40], 7, [1, 2]), Some(secondary_2m));
+}
+
 #[test]
 fn a_key_request_reaches_the_host_and_its_answer_the_link_layer() {
     let shared = Shared::new();
@@ -485,6 +633,28 @@ fn acknowledged_packets_complete_and_other_handles_are_dropped() {
     assert!(shared.next_acl_out().is_some());
     assert!(write(&hci, &AclPacket::new(ConnHandle::new(5), flags.0, flags.1, &[1])));
     assert!(!shared.has_acl_out());
+}
+
+#[test]
+fn data_beyond_the_credits_is_reported_only_where_the_host_unmasked_its_event() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    let flags = (AclPacketBoundary::FirstNonFlushable, AclBroadcastFlag::PointToPoint);
+    let packet = AclPacket::new(ConnHandle::new(0), flags.0, flags.1, &[5, 0, 4, 0, 1]);
+    let overflow = || {
+        for _ in 0..=ACL_OUT_BUFFERS {
+            assert!(write(&hci, &packet));
+        }
+        read(&hci)?.code()
+    };
+    // `TrouBLE`'s masks leave out Data Buffer Overflow.
+    assert_eq!(overflow(), None);
+    let mask = EventMask::new().enable_le_meta(true).enable_data_buffer_overflow(true);
+    assert_eq!(status_of(&hci, &SetEventMask::new(mask)), Some(SUCCESS));
+    assert_eq!(overflow(), Some(0x1A));
+    assert_eq!(read(&hci), None);
 }
 
 #[test]

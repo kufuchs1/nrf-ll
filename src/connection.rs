@@ -1604,10 +1604,14 @@ impl Connection {
                 }
             },
             Some(&mut LtkAnswer::Missing) => {
+                // As Zephyr (`rp_enc_send_reject_ind` in `ull_llcp_enc.c`):
+                // the rejection is our host's own answer and the link stays
+                // unencrypted, so the host hears of no Encryption Change; only
+                // the central's host learns of the failed start (Core, Vol 4,
+                // Part E, 7.8.26; Vol 6, Part D, 6.7).
                 self.enqueue(Llid::Control, &[OP_REJECT_IND, ERROR_KEY_MISSING]);
                 self.encryption.phase = Phase::Plain;
                 self.procedure_deadline = None;
-                self.encryption_change = Some((ERROR_KEY_MISSING, false, false));
             },
             None => {},
         }

@@ -1801,6 +1801,32 @@ fn entropy_wait_preserves_response_deadline_and_accepts_termination() {
 }
 
 #[test]
+fn a_first_start_without_a_key_is_rejected_without_an_encryption_change() {
+    let lookup = KeyLookup { ediv: [0x34, 0x12], rand: [3; 8] };
+    let shared = Shared::new();
+    shared.set_connected(true);
+    let prefetch = Prefetch::new();
+    let mut link = connection();
+    link.establishment_deadline = None;
+    link.encryption.phase = Phase::AwaitingKey(lookup, false);
+    link.drive_host(At(10), &shared, &prefetch);
+    assert_eq!(shared.take_event(), Some(Event::LtkRequest { ediv: 0x1234, rand: [3; 8] }));
+    assert_eq!(Link::new(&shared).ltk_reply(Epoch::for_test(1), None), Ok(()));
+    link.drive_host(At(20), &shared, &prefetch);
+    // `LL_REJECT_IND` with PIN or Key Missing, and the link goes on plain;
+    // the host, which gave no key, hears of no Encryption Change.
+    assert!(link.encryption.procedure == Procedure::First);
+    assert!(link.encryption.phase == Phase::Plain);
+    assert_eq!(link.procedure_deadline, None);
+    assert!(link.encryption_change.is_none());
+    assert_eq!(send_queue(&mut link, &shared), vec![(OP_REJECT_IND, false)]);
+    assert_eq!(link.current().plain.0.get(DATA_HEADER_LEN.strict_add(1)), Some(&ERROR_KEY_MISSING));
+    link.acknowledge(NESN, &shared);
+    link.drive_host(At(30), &shared, &prefetch);
+    assert_eq!(shared.take_event(), None);
+}
+
+#[test]
 fn a_key_refresh_without_a_key_ends_the_link_with_its_termination() {
     let lookup = KeyLookup { ediv: [0x34, 0x12], rand: [3; 8] };
     for acknowledged in [false, true] {

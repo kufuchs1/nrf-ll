@@ -925,6 +925,8 @@ fn directed_advertising_from_a_private_address_targets_a_new_address_of_the_peer
     // without a key or one the list does not hold: the identity, and no
     // random bytes.
     assert_eq!(link.remove_peer(other), Ok(()));
+    // Once removed, the peer is unknown (Core, Vol 4, Part E, 7.8.39).
+    assert_eq!(link.remove_peer(other), Err(Error::Invalid));
     assert_eq!(link.add_peer(keyless, [0; 16], local_irk), Ok(()));
     for (private, kind, peer) in [
         (false, DIRECTED, central),

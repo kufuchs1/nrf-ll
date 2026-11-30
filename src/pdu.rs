@@ -225,7 +225,12 @@ impl Peer {
 }
 
 /// An identity address: a [`Peer`] that is a public address, or a static
-/// random one (the two most significant bits set), and not zero.
+/// random one (the two most significant bits set).
+///
+/// Its value is not limited (Core, Vol 4, Part E, 7.8.38; Zephyr's
+/// `ll_rl_add` in `ull_filter.c` checks none): `TrouBLE` lists the zero
+/// public address with only the local identity resolving key, so that the
+/// link layer makes resolvable private addresses before any bond exists.
 ///
 /// A bond keeps only such an address: a resolvable or non-resolvable private
 /// address changes, so a bond with it would not find the central again.
@@ -234,17 +239,13 @@ impl Peer {
 pub struct IdentityAddress(Peer);
 
 impl IdentityAddress {
-    /// `peer` as an identity address, or `None` if it is zero, or random
-    /// but not static.
+    /// `peer` as an identity address, or `None` if it is random but not
+    /// static.
     #[inline]
     #[must_use = "the address is only checked"]
     pub const fn new(peer: Peer) -> Option<Self> {
         let [.., top] = peer.address;
-        if peer.address == [0; ADDRESS_LEN] || (peer.random && top & STATIC_RANDOM != STATIC_RANDOM) {
-            None
-        } else {
-            Some(Self(peer))
-        }
+        if peer.random && top & STATIC_RANDOM != STATIC_RANDOM { None } else { Some(Self(peer)) }
     }
 
     /// The address with its type.

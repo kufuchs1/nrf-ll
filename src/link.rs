@@ -176,7 +176,7 @@ const PRIVATE_ADDRESS_TIMEOUT_MAX: u16 = 0x0E10;
 /// Shortest advertising interval in units of 0.625 ms.
 const ADV_INTERVAL_MIN: u16 = 0x0020;
 /// Longest advertising interval in units of 0.625 ms.
-const ADV_INTERVAL_MAX: u16 = 0x4000;
+pub(crate) const ADV_INTERVAL_MAX: u16 = 0x4000;
 /// Disconnection reasons the host may give (Core, Vol 4, Part E, 7.1.6):
 /// authentication failure, remote user, low resources, power off,
 /// unsupported remote feature, pairing with unit key not supported and
@@ -697,7 +697,7 @@ impl AdvParams {
     pub const fn interval(self, interval: u16) -> Self { Self { interval, ..self } }
 
     /// Whether the parameters are in range.
-    const fn is_valid(&self) -> bool {
+    pub(crate) const fn is_valid(&self) -> bool {
         let interval_valid = self.kind.is_high_duty() || (ADV_INTERVAL_MIN..=ADV_INTERVAL_MAX).contains(&self.interval);
         #[cfg(feature = "extended-advertising")]
         if !chip::PHY_2M && matches!(self.secondary_phy, Phy::M2) {
@@ -834,6 +834,10 @@ struct HostState {
     remote_features:  u8,
     /// Fragments of the link the host queued.
     sent:             u32,
+    /// What the host learns about the last link that started, kept when it
+    /// ends: the transport reports a link whose end came before the host
+    /// read its start ([`Link::info_of`]).
+    started:          Option<Info>,
     /// Data length new links start with: payload octets and time.
     suggested_length: [u16; 2],
     /// When the target of directed advertising is due for renewal while our
@@ -906,6 +910,7 @@ impl HostState {
             queries: 0,
             remote_features: 0,
             sent: 0,
+            started: None,
             suggested_length: LENGTH_DEFAULT,
             #[cfg(feature = "directed-advertising")]
             target_expires: None,
@@ -1438,7 +1443,9 @@ impl Shared {
     ) -> Epoch {
         self.state.lock(|state| {
             let epoch = Epoch(state.epoch);
-            state.info = Some(Info { central_accuracy, directed, epoch, identity, local, params, peer });
+            let info = Info { central_accuracy, directed, epoch, identity, local, params, peer };
+            state.info = Some(info);
+            state.started = Some(info);
             state.counters = Counters::NONE;
             epoch
         })
@@ -1850,6 +1857,15 @@ impl<'shared> Link<'shared> {
     #[must_use = "the information is only read"]
     pub fn info(&self) -> Option<Info> { self.shared.state.lock(|state| state.info) }
 
+    /// What the host learns about the link of `epoch` if it was the last to
+    /// start, whether or not it still runs: a link may end before the
+    /// transport reads its start, and the host is still owed both its
+    /// connection complete and its disconnection complete events (Core,
+    /// Vol 4, Part E, 7.7.65.1 and 7.7.65.10).
+    pub(crate) fn info_of(self, epoch: Epoch) -> Option<Info> {
+        self.shared.state.lock(|state| state.started.filter(|info| info.epoch == epoch))
+    }
+
     /// Answers [`Event::LtkRequest`] with the long term key, least
     /// significant octet first as the link layer takes it, or with `None`
     /// if the host has no key, which rejects the encryption. A key the
@@ -2007,15 +2023,19 @@ impl<'shared> Link<'shared> {
     ///
     /// # Errors
     ///
-    /// [`Error::Disallowed`] while advertising resolves addresses.
+    /// [`Error::Disallowed`] while advertising resolves addresses,
+    /// [`Error::Invalid`] if the list does not hold the peer.
     #[inline]
     pub fn remove_peer(&self, identity: Peer) -> Result<(), Error> {
         self.check_resolving_change()?;
         self.shared.state.lock(|state| {
-            state.adv.resolving.remove(identity);
-            state.forget_address();
-        });
-        Ok(())
+            if state.adv.resolving.remove(identity) {
+                state.forget_address();
+                Ok(())
+            } else {
+                Err(Error::Invalid)
+            }
+        })
     }
 
     /// Answers [`Event::ParamsRequested`]: with the parameters to offer, or

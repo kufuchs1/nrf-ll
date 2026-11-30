@@ -127,21 +127,29 @@ Behaviour worth knowing:
   Address (TrouBLE's `set_random_address`). Own address type 0x02 is treated as 0x03.
 - **Flow control:** LE Read Buffer Size reports the link layer's queue towards the air (27 octets and 4 packets, or
   251 and 2 with `data-length`). A packet counts as completed once the central acknowledged it, so a host within its
-  credits always finds room; a packet beyond them is dropped with Data Buffer Overflow. There is no flow control
+  credits always finds room; a packet beyond them is dropped with Data Buffer Overflow, where the host unmasked it
+  (TrouBLE does not). There is no flow control
   towards the host: the link layer does not acknowledge a packet from the central while its queue towards the host is
   full, and the central sends it again.
 - **Handles** count up from 0 to 0x0EFF and wrap, so a command for a link that ended cannot reach the next one.
 - **Masked events** are answered as Zephyr's controller does: a masked Long Term Key Request gets the negative reply,
   a masked Remote Connection Parameter Request is rejected with Unsupported Remote Feature (0x1A). A link whose
-  connection complete event the host masked is never reported, nor its data or its end.
+  connection complete event the host masked is never reported, nor its data or its end. A link that ended before the
+  host read its connection complete event is still reported, with Advertising Set Terminated, and then its end: the
+  host learns from these that advertising stopped.
 - **Encryption Change** is always the first version, as Zephyr's controller sends it, also when the host unmasks the
   second: it would add only the key size, which is always 16 octets here, and TrouBLE handles the first alone.
+- **Advertising parameters** out of range are refused by the parameters command, as Zephyr's controller does, not
+  first when advertising is enabled.
 - **Legacy advertising** enabled again while it runs succeeds and changes nothing, as in Zephyr's controller. New
   advertising or scan response data during directed advertising is only kept, as `ADV_DIRECT_IND` carries none: high
   duty cycle directed advertising still ends 1.28 s after it was enabled, with Advertising Timeout (0x3C).
 - **Extended advertising** has one set: connectable undirected, or connectable directed at low duty cycle, without scan
   response data. A duration or a maximum number of events is refused with 0x11, as the link layer advertises until a
-  central connects or the host stops it. Beside it the legacy advertising commands get Command Disallowed (0x0C), as
+  central connects or the host stops it, and so is an interval range that does not reach 10.24 s or less; advertising
+  runs at the range's minimum. LE Set Extended Advertising Data takes up to 251 octets in one command, of which the
+  set holds the 245 (242 on the nRF51) LE Read Maximum Advertising Data Length reports; more gets Memory Capacity
+  Exceeded (0x07). Beside it the legacy advertising commands get Command Disallowed (0x0C), as
   the specification has it for the mix; disabling legacy advertising succeeds. With TrouBLE, enable its feature
   `extended-advertising` and advertise with `advertise_ext`.
 - **The lock** around the transport's state is Embassy's `PanicRawMutex`, which holds no interrupts off, so the
@@ -165,7 +173,8 @@ The link layer's security does not depend on the host, and the transport keeps i
   parameters, ping) ends that procedure with Unsupported Remote Feature (0x1A). During a key refresh it counts only
   when it arrives encrypted, so an unauthenticated packet cannot switch off LE 2M or data length for the rest of the
   link. A host without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing, 0x06), and the link goes on
-  unencrypted; after a pause the link layer ends the link with `LL_TERMINATE_IND` and 0x06 instead (5.1.3.1), which
+  unencrypted with no Encryption Change for the host, which gave the answer itself (as Zephyr; Core, Vol 6, Part D,
+  6.7); after a pause the link layer ends the link with `LL_TERMINATE_IND` and 0x06 instead (5.1.3.1), which
   the host learns from Disconnection Complete with that reason.
 - **Keys.** The long term key of LE Long Term Key Request Reply goes to the link layer, which overwrites it once the
   session key is derived, or when the link ends. The session key, IVs and CCM state are overwritten when the link
@@ -185,7 +194,9 @@ The link layer's security does not depend on the host, and the transport keeps i
   key in the list rather than the identity address, a deliberate deviation for hosts that give every peer the same
   key. Advertising whose local key the host removes moves to the identity address. A peer added again with the same
   keys keeps its entry and privacy mode; with other keys, or with another peer's identity resolving key, it is refused
-  with Invalid HCI Command Parameters (0x12).
+  with Invalid HCI Command Parameters (0x12). Any public or static random identity is listed, the zero public address
+  included, which TrouBLE lists with only the local key before any bond exists (Core, Vol 4, Part E, 7.8.38; as
+  Zephyr). Removing a peer the list does not hold answers Unknown Connection Identifier (0x02, 7.8.39).
 
 What stays the host's job: pairing, bonding and their policy. TrouBLE's security manager handles LE Secure
 Connections; limits on repeated pairing attempts, bond storage and the Service Changed and ATT timeouts are on the
