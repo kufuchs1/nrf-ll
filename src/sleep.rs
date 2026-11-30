@@ -17,7 +17,8 @@
 //! radio start that a TIMER0 or TIMER1 compare or a radio shortcut triggers
 //! use [`until_within`], which gives up after a number of RTC ticks: a
 //! compare written after its time never fires, and nothing else would end
-//! the wait.
+//! the wait. Its bound is an RTC0 compare of its own, so the CPU wakes once
+//! for it, and only if the start did not come.
 
 use cortex_m::{asm, peripheral::SCB};
 use embassy_nrf::{
@@ -30,8 +31,14 @@ const SEVONPEND: u32 = 1_u32.strict_shl(4);
 /// Mask of the 24-bit RTC counter.
 const RTC_MASK: u32 = 0x00FF_FFFF;
 /// RTC ticks a bounded wait counts on top of its time: the tick it started
-/// in may be about to end, and the tick it ends in may have just begun.
+/// in may be about to end, and the wait ends up to a tick before its
+/// compare (see [`bound_reached`]).
 const ROUNDING_TICKS: u32 = 2;
+/// RTC0 compare register of the bound of [`until_within`]. The clock uses
+/// CC[0] to restart TIMER0 and CC[1] to read it; RTC0 has three on every
+/// chip, and the third is free. Only its event's interrupt is enabled,
+/// never its routing to PPI.
+const RTC_BOUND: usize = 2;
 
 /// Clears the TICK event and every wake source the link layer uses.
 fn clear() {
@@ -93,8 +100,8 @@ where
     sleep(ready);
 }
 
-/// Sleeps until `ready` holds or `us` microseconds passed on the RTC,
-/// waking at least every RTC tick (30.5 us). Returns whether `ready` held.
+/// Sleeps until `ready` holds or `ticks` RTC ticks passed, as
+/// [`bound_ticks`] counts them for a time. Returns whether `ready` held.
 ///
 /// For the short waits on a radio start that hardware triggers: a TIMER0
 /// compare, the TIMER1 compare of a turnaround, or a radio shortcut. Such a
@@ -102,26 +109,52 @@ where
 /// forever; the bound runs on RTC0, which runs whatever TIMER0 and TIMER1
 /// do. The bound is generous: it is a backstop for a late start the caller
 /// did not detect, and an expired bound is handled as the start missed.
+///
+/// The bound is the compare [`RTC_BOUND`], `ticks` after the counter read
+/// here, so the CPU wakes for it once, not on every tick. A compare written
+/// less than two ticks ahead of the counter may not fire, so the counter is
+/// checked as well, after the compare was written: whenever the wait goes
+/// to sleep, it was at least two ticks short of the compare when written.
 #[inline]
-pub fn until_within<Ready>(us: u32, mut ready: Ready) -> bool
+pub fn until_within<Ready>(ticks: u32, mut ready: Ready) -> bool
 where
     Ready: FnMut() -> bool,
 {
     let since = RTC.counter().read().counter();
-    let ticks = bound_ticks(us);
-    until_tick(|| ready() || ticks_past(since, RTC.counter().read().counter(), ticks));
+    RTC.cc(RTC_BOUND).write(|w| w.set_compare(bound_compare(since, ticks)));
+    RTC.events_compare(RTC_BOUND).write_value(0);
+    RTC.intenset().write(|w| w.set_compare(RTC_BOUND, true));
+    sleep(|| {
+        ready()
+            || RTC.events_compare(RTC_BOUND).read() != 0
+            || bound_reached(since, RTC.counter().read().counter(), ticks)
+    });
+    RTC.intenclr().write(|w| w.set_compare(RTC_BOUND, true));
+    RTC.events_compare(RTC_BOUND).write_value(0);
+    clear();
     ready()
 }
 
-/// The RTC ticks a bounded wait of `us` microseconds counts: whole ticks of
-/// 15625/512 us and [`ROUNDING_TICKS`], so that it never ends early.
-const fn bound_ticks(us: u32) -> u32 {
-    u64::from(us).wrapping_shl(9).div_ceil(15_625).saturating_cast::<u32>().saturating_add(ROUNDING_TICKS)
+/// The RTC ticks a bounded wait of `us` microseconds counts, at least the
+/// time asked for. A tick is 15625/512 us, 30.52 us, and the ticks are
+/// counted as `us / 32 + us / 512`, slightly more than `us / 30.52`, with
+/// shifts alone: no division, which the nRF51's Cortex-M0 does in
+/// software. Two ticks make up for the rounding down of the shifts and
+/// [`ROUNDING_TICKS`] for the ticks at either end of the wait.
+pub const fn bound_ticks(us: u32) -> u32 {
+    us.wrapping_shr(5).saturating_add(us.wrapping_shr(9)).saturating_add(2).saturating_add(ROUNDING_TICKS)
 }
 
-/// Whether the 24-bit RTC counter went more than `ticks` past `since` when
-/// it reads `now`, across its wrap.
-const fn ticks_past(since: u32, now: u32, ticks: u32) -> bool { now.wrapping_sub(since) & RTC_MASK > ticks }
+/// The value of the compare [`RTC_BOUND`] for a bound of `ticks` from the
+/// counter value `since`, on the 24-bit counter that wraps.
+const fn bound_compare(since: u32, ticks: u32) -> u32 { since.wrapping_add(ticks) & RTC_MASK }
+
+/// Whether a bound of `ticks` from the counter value `since` is reached
+/// when the counter reads `now`, across its wrap: one tick before its
+/// compare, from where a compare written then might not fire.
+const fn bound_reached(since: u32, now: u32, ticks: u32) -> bool {
+    now.wrapping_sub(since) & RTC_MASK >= ticks.saturating_sub(1)
+}
 
 /// Sleeps until `ready` holds, waking at least every RTC tick (30.5 us), for
 /// waits of a few ticks on RTC0 compares that may have been missed.
@@ -140,28 +173,59 @@ where
 mod tests {
     use super::*;
 
+    /// Microseconds of `ticks` RTC ticks, rounded down.
+    fn ticks_us(ticks: u32) -> u64 { u64::from(ticks).strict_mul(15_625).strict_div(512) }
+
     #[test]
-    fn a_bounded_wait_counts_whole_ticks_and_never_ends_early() {
-        // 150 us are 4.9 ticks: five, and the two of the rounding.
-        assert_eq!(bound_ticks(150), 7);
-        assert_eq!(bound_ticks(0), 2);
-        // A tick is 30.5 us: the wait ends once more ticks than the bound
-        // passed, at least the time asked for.
-        for us in [0_u32, 1, 30, 31, 150, 300, 1000, 17_040] {
+    fn a_bounded_wait_never_ends_before_its_time() {
+        // The turnaround's 300 us: 9 and 0 ticks by the shifts, the 2 of
+        // their rounding and the 2 at the ends.
+        assert_eq!(bound_ticks(300), 13);
+        assert_eq!(bound_ticks(0), 4);
+        // The wait may end a tick before its compare, and the tick it
+        // started in may have been about to end: two ticks short.
+        let mut us: u32 = 0;
+        while us < 20_000 {
             let ticks = bound_ticks(us);
-            assert!(u64::from(ticks).strict_mul(15_625).strict_div(512) >= u64::from(us), "{us} us");
+            assert!(ticks_us(ticks.strict_sub(2)) >= u64::from(us), "{us} us");
+            us = us.strict_add(7);
         }
+        for long in [100_000_u32, 10_000_000, 0x7FFF_FFFF] {
+            assert!(ticks_us(bound_ticks(long).strict_sub(2)) >= u64::from(long), "{long} us");
+        }
+        // Not much longer either: 10 ms take 335 ticks, 10.22 ms.
+        assert!(ticks_us(bound_ticks(10_000)) <= 10_250);
     }
 
     #[test]
     fn the_bound_of_a_wait_holds_across_the_wrap_of_the_rtc() {
-        assert!(!ticks_past(100, 100, 7));
-        assert!(!ticks_past(100, 107, 7));
-        assert!(ticks_past(100, 108, 7));
+        assert_eq!(bound_compare(100, 13), 113);
+        assert!(!bound_reached(100, 100, 13));
+        assert!(!bound_reached(100, 111, 13));
+        assert!(bound_reached(100, 112, 13));
         // The 24-bit counter wraps from 0xFF_FFFF to 0.
-        assert!(!ticks_past(0x00FF_FFFE, 0x0000_0005, 7));
-        assert!(ticks_past(0x00FF_FFFE, 0x0000_0006, 7));
+        assert_eq!(bound_compare(0x00FF_FFFE, 13), 11);
+        assert!(!bound_reached(0x00FF_FFFE, 9, 13));
+        assert!(bound_reached(0x00FF_FFFE, 10, 13));
         // A counter read with stray upper bits still counts on 24 bits.
-        assert!(!ticks_past(0x00FF_FFFE, 0x0100_0005, 7));
+        assert!(!bound_reached(0x00FF_FFFE, 0x0100_0009, 13));
+    }
+
+    #[test]
+    fn a_wait_that_sleeps_has_its_compare_at_least_two_ticks_ahead() {
+        // The compare is written before the counter is checked: if the
+        // check finds the bound not reached, the counter was at least two
+        // ticks short of the compare when it was written, and the compare
+        // fires. Across the wrap as well.
+        for since in [0_u32, 1000, 0x00FF_FFF0, 0x00FF_FFFF] {
+            let ticks = bound_ticks(0);
+            let compare = bound_compare(since, ticks);
+            for elapsed in 0..ticks {
+                let now = since.wrapping_add(elapsed) & RTC_MASK;
+                if !bound_reached(since, now, ticks) {
+                    assert!(compare.wrapping_sub(now) & RTC_MASK >= 2, "{since}, {elapsed}");
+                }
+            }
+        }
     }
 }

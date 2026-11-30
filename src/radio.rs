@@ -824,9 +824,12 @@ impl<'peripherals> Radio<'peripherals> {
     /// Sets what the radio does after the packet under way, and tells
     /// whether that came in time: before the packet's END on the nRF52
     /// chips, where TIMER1 starts at it, before its DISABLED on the nRF51,
-    /// where the shortcut acts at it. Call it with that event of the packet
-    /// before cleared, as [`Self::wait_end`] and [`Self::wait_switched`]
-    /// leave it.
+    /// where the shortcut acts at it; there the packet's END, which comes
+    /// first, counts as well, as a DISABLED may have merged into the one of
+    /// the packet before. Call it with the END of the packet before cleared,
+    /// as [`Self::wait_end`] and [`Self::rearm_receive`] leave it, and on the
+    /// nRF51 also its DISABLED, as [`Self::wait_switched`] leaves it there;
+    /// on the nRF52 chips `wait_switched` clears DISABLED but not END.
     ///
     /// A turnaround set too late never starts, and the one it replaced may
     /// have: a CPU held up, by a flash operation, say, past the packet under
@@ -862,15 +865,16 @@ impl<'peripherals> Radio<'peripherals> {
     }
 
     /// Sleeps until `ready` holds, woken by the radio events in `events`, or
-    /// until `us` microseconds passed on the RTC. Returns whether `ready`
-    /// held. Only the nRF51's turnaround waits on a radio event this way.
+    /// until `ticks` RTC ticks passed ([`sleep::until_within`]). Returns
+    /// whether `ready` held. Only the nRF51's turnaround waits on a radio
+    /// event this way.
     #[cfg(feature = "nrf51")]
-    fn sleep_within<Ready>(us: u32, events: impl Fn(&mut Int), ready: Ready) -> bool
+    fn sleep_within<Ready>(ticks: u32, events: impl Fn(&mut Int), ready: Ready) -> bool
     where
         Ready: FnMut() -> bool,
     {
         REGS.intenset().write(&events);
-        let held = sleep::until_within(us, ready);
+        let held = sleep::until_within(ticks, ready);
         REGS.intenclr().write(events);
         interrupt::RADIO.unpend();
         held

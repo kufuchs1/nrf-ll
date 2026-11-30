@@ -1767,9 +1767,9 @@ impl Connection {
         radio.clear_ready();
         let Some(ahead) = clock.receive_ahead(radio, enable) else {
             // The start passed before its compare was armed, which would then
-            // never fire: a CPU held up past it. The event is missed, as
-            // Zephyr aborts an event whose start passed in its prepare
-            // (`lll_preempt_calc` in `lll_peripheral.c`): no anchor, the
+            // never fire: a CPU held up past it. The event is missed, never
+            // started late, as Zephyr's abort of an event whose prepare came
+            // too late treats it (see `Clock::start_at`): no anchor, the
             // supervision timeout runs on, and the next window widens.
             self.count_late_start();
             clock.cancel_start();
@@ -1837,6 +1837,9 @@ impl Connection {
                 }
             }
             radio.wait_end();
+            // The END of our answer, which the reception after it is timed
+            // from.
+            let ours = clock.end_time();
             clock.cancel_start();
             if !more {
                 break;
@@ -1851,16 +1854,19 @@ impl Connection {
                 return Some(anchor);
             }
             self.start_decryption(radio);
-            // A reception the turnaround did not start, or a packet that
-            // ended before the turnaround to answer it was set, is missed:
-            // the central sends it again at the next event.
-            if !radio.wait_switched() || !radio.set_turnaround_before_end(Turnaround::Transmit) {
+            // A reception the turnaround did not start, a packet that ended
+            // before the turnaround to answer it was set, or one whose access
+            // address or end `rearm_receive` cleared, is missed: the central
+            // sends it again at the next event.
+            if !radio.wait_switched()
+                || !radio.set_turnaround_before_end(Turnaround::Transmit)
+                || Self::rearm_erased(radio, clock, ours)
+            {
                 self.count_late_start();
                 self.stop_listening(radio);
                 return Some(anchor);
             }
-            let listen_until =
-                clock.end_time().after(T_IFS_US).after(Micros(self.phy.address_offset_us())).after(RX_TAIL_US);
+            let listen_until = ours.after(T_IFS_US).after(Micros(self.phy.address_offset_us())).after(RX_TAIL_US);
             let heard = Self::wait_address(radio, clock, listen_until);
             self.reception.after_ours(self.phy, heard);
             if !heard {
@@ -2911,6 +2917,18 @@ impl Connection {
         shared.set_next_event(embassy_time::Instant::now(), ahead, queue_lead(clock.crystal().lead), self.interval);
     }
 
+    /// Whether [`Radio::rearm_receive`] cleared the access address or the
+    /// END of the central's next packet, after our answer ended at `ours`:
+    /// a CPU held up past them after our answer. Their events are gone, and
+    /// the wait for the access address would take the packet for one that
+    /// never came, but TIMER0 captured their times. The captures are read
+    /// before the events, so that an event coming in between finds its
+    /// capture still before `ours`.
+    fn rearm_erased(radio: &Radio<'_>, clock: &Clock<'_>, ours: At) -> bool {
+        let (address, end) = (clock.address_time(), clock.end_time());
+        erased(ours, address, radio.has_address()) || erased(ours, end, radio.is_end())
+    }
+
     /// Logs the counters since the last call and tells the host the link's
     /// counters, with the crystal's restarts as the clock counts them, at
     /// `now`.
@@ -3761,6 +3779,12 @@ const fn next_report(due: At, now: At) -> At {
     let next = due.after(REPORT_INTERVAL_US);
     if next.reached_by(now) { now.after(REPORT_INTERVAL_US) } else { next }
 }
+
+/// Whether a radio event whose time TIMER0 captured at `captured` came
+/// after `ours`, the END of our answer, and its event flag, `event`, was
+/// cleared since: an event of the central's next packet that the rearming
+/// of the reception erased.
+const fn erased(ours: At, captured: At, event: bool) -> bool { captured.offset_from(ours) > 0 && !event }
 
 /// The progress deadline in seconds ([`health::checkpoint`]) before a sleep
 /// of `sleep` through skipped events: the sleep in whole seconds, rounded up,
