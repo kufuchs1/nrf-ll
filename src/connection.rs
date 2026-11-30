@@ -417,6 +417,15 @@ enum Retained {
     PhyUpdate,
 }
 
+/// The side that started a procedure.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Side {
+    /// The central.
+    Central,
+    /// This side.
+    Peripheral,
+}
+
 /// How far the termination the host asked for got.
 #[derive(Clone, Copy, Eq)]
 #[derive_const(PartialEq)]
@@ -927,6 +936,10 @@ pub struct Connection {
     phy_ahead:              Option<Phy> = None,
     /// The PHY update this side asks for.
     phy_request:            Request = Request::NotStarted,
+    /// The side that started the running PHY procedure: the central's
+    /// `LL_PHY_REQ` takes the place of ours, and an `LL_UNKNOWN_RSP` naming
+    /// `LL_PHY_REQ` then answers nothing of ours.
+    phy_started_by:         Side = Side::Peripheral,
     /// PHY procedure completion awaiting notification.
     phy_status:             Option<u8> = None,
     /// PHY change and its instant.
@@ -2051,22 +2064,26 @@ impl Connection {
     fn handle_control(&mut self, payload: &[u8], encrypted: bool) {
         let Some((&code, params)) = payload.split_first() else { return };
         // While encryption starts or pauses, the central may only take the
-        // procedure on or end the link (`Phase::control_rule`), or end a
-        // procedure of ours it does not know ([`Self::unknown_to_ours`]).
+        // procedure on or end the link (`Phase::control_rule`), or, once our
+        // `LL_ENC_RSP` is queued, end a procedure of ours it does not know
+        // (`Encryption::takes_unknown_response`, [`Self::unknown_to_ours`]).
+        // Any other PDU is unexpected there, and the link ends with MIC
+        // Failure (`Phase::refusal`).
         let (rule, can_answer) = self.encryption.phase.control_rule(code);
-        let allowed = rule || self.unknown_to_ours(code, params);
+        let allowed = rule || (self.encryption.takes_unknown_response(encrypted) && self.unknown_to_ours(code, params));
         if !allowed {
-            self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+            self.abort = Some(self.encryption.phase.refusal());
             return;
         }
         if control_len(code).is_some_and(|len| params.len() != len) {
             // A PDU of the wrong length counts as one this side does not
             // know, as in other controllers, unless an answer would get
-            // in the way of a running encryption procedure.
+            // in the way of a running encryption procedure, to which it is
+            // unexpected as any other.
             if can_answer {
                 self.enqueue(Llid::Control, &[OP_UNKNOWN_RSP, code]);
             } else {
-                self.abort = Some(ERROR_INVALID_PARAMETERS);
+                self.abort = Some(self.encryption.phase.refusal());
             }
             return;
         }
@@ -2130,7 +2147,7 @@ impl Connection {
             OP_ENC_REQ => {
                 let refresh = self.encryption.phase == Phase::Paused;
                 if !refresh && self.encryption.phase != Phase::Plain {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.abort = Some(self.encryption.phase.refusal());
                     return;
                 }
                 self.encryption.procedure = if refresh { Procedure::Refresh } else { Procedure::First };
@@ -2143,7 +2160,7 @@ impl Connection {
             },
             OP_START_ENC_RSP => {
                 if !encrypted || self.encryption.phase != Phase::AwaitingStartResponse {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.abort = Some(self.encryption.phase.refusal());
                     return;
                 }
                 self.encryption.phase = Phase::Encrypted;
@@ -2158,7 +2175,7 @@ impl Connection {
             },
             OP_PAUSE_ENC_REQ => {
                 if !encrypted || self.encryption.phase != Phase::Encrypted {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.abort = Some(self.encryption.phase.refusal());
                     return;
                 }
                 self.procedure_deadline = Some(self.last_valid.after(PROCEDURE_TIMEOUT_US));
@@ -2167,7 +2184,7 @@ impl Connection {
             },
             OP_PAUSE_ENC_RSP => {
                 if encrypted || self.encryption.phase != Phase::AwaitingPauseResponse {
-                    self.abort = Some(ERROR_PDU_NOT_ALLOWED);
+                    self.abort = Some(self.encryption.phase.refusal());
                     return;
                 }
                 // PDUs prepared from now on stay plain. Only an empty PDU can
@@ -2264,6 +2281,7 @@ impl Connection {
             }
             // The central's procedure takes the place of ours.
             self.phy_request = Request::Requested(self.last_valid.after(PROCEDURE_TIMEOUT_US));
+            self.phy_started_by = Side::Central;
             let [tx, rx] = self.preferred_phys;
             // The central may send to us on LE Coded if both name it.
             #[cfg(feature = "coded-phy")]
@@ -2375,7 +2393,9 @@ impl Connection {
             _ => return,
         };
         match opcode {
-            OP_PHY_REQ => {
+            // An unknown response naming `LL_PHY_REQ` ends only a request of
+            // ours that waits for its answer, not the central's procedure.
+            OP_PHY_REQ if code != OP_UNKNOWN_RSP || self.unknown_to_ours(code, params) => {
                 self.phy_request = Request::Done;
                 // No PHY is ahead once our request ended.
                 #[cfg(feature = "coded-phy")]
@@ -3492,6 +3512,7 @@ impl Connection {
                 self.expect_tx_phys(tx);
                 self.enqueue(Llid::Control, &[OP_PHY_REQ, tx, rx]);
                 self.phy_request = Request::Requested(deadline);
+                self.phy_started_by = Side::Peripheral;
             } else {
                 // With LE 1M alone there is no PHY update procedure: the
                 // host's request completes at once, on LE 1M.
@@ -3660,17 +3681,23 @@ impl Connection {
 
     /// Whether `code` with `params` is an `LL_UNKNOWN_RSP` that names the PDU
     /// of a procedure of ours still waiting for the central's answer: our
-    /// feature exchange, PHY request, data length request, connection
-    /// parameter request or ping. Such a response is the answer of a central
-    /// that does not know the procedure, and may come while the central's
-    /// encryption start or pause runs, as the central may have queued it
-    /// before it started that procedure. It then ends our procedure as
-    /// outside of it ([`Self::handle_rejection`]), with Unsupported Remote
-    /// Feature, and changes nothing of the encryption procedure and queues
-    /// nothing in front of its next step, as in Zephyr, whose `ull_cp_rx`
-    /// gives an `LL_UNKNOWN_RSP` naming the PDU of the active local procedure
-    /// to that procedure, also while the remote encryption procedure runs and
-    /// has paused the local ones (`llcp_lr_pause`). Any other unknown
+    /// feature exchange, our PHY request (not the central's, which took the
+    /// place of ours), data length request, connection parameter request or
+    /// ping. Such a response is the answer of a central that does not know
+    /// the procedure, and may come while the central's encryption start runs
+    /// (Core, Vol 6, Part B, 5.1.3.1), as the central may have queued it
+    /// before it started that procedure; when it may, the encryption state
+    /// says ([`Encryption::takes_unknown_response`]). It then ends our
+    /// procedure as outside of it ([`Self::handle_rejection`]), with
+    /// Unsupported Remote Feature, and changes nothing of the encryption
+    /// procedure and queues nothing in front of its next step. Zephyr's
+    /// `ull_cp_rx` likewise gives an `LL_UNKNOWN_RSP` naming the PDU of the
+    /// active local procedure (its `tx_opcode`) to that procedure while the
+    /// remote encryption procedure runs and has paused the local ones
+    /// (`llcp_lr_pause`). This side is stricter: Zephyr also hands that
+    /// procedure its own response and an `LL_REJECT_EXT_IND` naming it, which
+    /// here still end the link, as does an unknown response before our
+    /// `LL_ENC_RSP` or a plain one during a key refresh. Any other unknown
     /// response, also one that names our version indication, which every
     /// controller has to know and whose unknown response Zephyr ends the link
     /// for, takes no procedure of ours on.
@@ -3678,7 +3705,7 @@ impl Connection {
         let (OP_UNKNOWN_RSP, &[opcode]) = (code, params) else { return false };
         match opcode {
             OP_PERIPHERAL_FEATURE_REQ => matches!(self.features_request, Request::Requested(_)),
-            OP_PHY_REQ => matches!(self.phy_request, Request::Requested(_)),
+            OP_PHY_REQ => matches!((self.phy_request, self.phy_started_by), (Request::Requested(_), Side::Peripheral)),
             OP_LENGTH_REQ => matches!(self.length_request, Request::Requested(_)),
             OP_CONNECTION_PARAM_REQ => self.param_request.is_some(),
             OP_PING_REQ => self.ping_request.is_some(),
