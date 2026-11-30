@@ -288,8 +288,12 @@ impl ParamRange {
     const fn fields(self) -> [u16; 4] { [self.interval_min, self.interval_max, self.latency, self.timeout] }
 
     /// Whether the range is within the ranges of the specification: an
-    /// interval of 7.5 ms to 4 s, a latency and a timeout that fit it.
-    pub(crate) const fn is_valid(self) -> bool {
+    /// interval of 7.5 ms to 4 s, a latency and a timeout that fit it. The
+    /// link layer refuses another range with [`Error::Invalid`]; a host
+    /// checks a range with it before it asks the central for it over L2CAP.
+    #[inline]
+    #[must_use = "the check is only computed"]
+    pub const fn is_valid(self) -> bool {
         self.interval_min <= self.interval_max
             && self.interval_min >= 6
             && ParamCheck {

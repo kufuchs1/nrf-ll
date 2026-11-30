@@ -105,6 +105,21 @@ fn the_transmit_power_ceiling_is_a_level_and_outlives_a_reset() {
     assert_eq!(shared.max_power(), 8);
 }
 
+/// The ranges of the specification, which a host checks a range against
+/// before it asks the central for it over L2CAP: an interval of 7.5 ms to
+/// 4 s, the shortest first, and a supervision timeout longer than twice the
+/// longest interval with the latency.
+#[test]
+fn a_parameter_range_is_valid_within_the_ranges_of_the_specification() {
+    assert!(ParamRange::new(6, 12, 0, 100).is_valid());
+    assert!(ParamRange::new(3200, 3200, 0, 3200).is_valid());
+    assert!(!ParamRange::new(12, 6, 0, 100).is_valid());
+    assert!(!ParamRange::new(5, 12, 0, 100).is_valid());
+    assert!(!ParamRange::new(3200, 3201, 0, 3200).is_valid());
+    assert!(ParamRange::new(40, 40, 318, 3200).is_valid());
+    assert!(!ParamRange::new(40, 40, 319, 3200).is_valid());
+}
+
 #[test]
 fn a_second_connection_update_waits_for_the_first_to_complete() {
     let shared = Shared::new();
