@@ -1568,28 +1568,6 @@ impl<'shared> Link<'shared> {
         })
     }
 
-    /// [`Self::advertise`] with `fill` and `encrypt` in place of the RNG
-    /// and the ECB, for the host tests: our private address is a new one
-    /// each call, not kept for its lifetime, which needs the clock.
-    #[cfg(all(test, feature = "directed-advertising"))]
-    pub(crate) fn advertise_drawn<Fill, Encrypt>(
-        self,
-        params: &AdvParams,
-        (adv, scan): (&[u8], &[u8]),
-        mut fill: Fill,
-        encrypt: Encrypt,
-    ) -> Result<(), Error>
-    where
-        Fill: FnMut(&mut [u8]),
-        Encrypt: Fn([u8; 16], [u8; 16]) -> [u8; 16] + Copy,
-    {
-        let identity = self.shared.state.lock(|state| state.adv.address);
-        self.advertise_with(params, adv, scan, |key| OnAir {
-            own:    key.map_or(identity, |private_key| new_private_address(private_key, &mut fill, encrypt)),
-            target: self.shared.directed_target_with((params.private, params.kind, params.peer), &mut fill, encrypt),
-        })
-    }
-
     /// [`Self::advertise`] with the addresses on air from `on_air`, given
     /// the local key of the private address the parameters ask for, if any.
     /// `on_air` runs outside the critical section, once the parameters were

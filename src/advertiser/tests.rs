@@ -22,7 +22,6 @@ pub(super) const CENTRAL: Peer = Peer::new([1, 2, 3, 4, 5, 6], false);
 /// Our own key.
 pub(super) const LOCAL_IRK: [u8; 16] = [0x5A; 16];
 
-
 /// Whether `address` resolves with `irk`, in software.
 pub(super) fn resolves(irk: [u8; 16], address: [u8; 6]) -> bool { resolves_with(irk, address, software) }
 
