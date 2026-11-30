@@ -6,8 +6,9 @@ use crate::{
     pdu::Peer,
 };
 
-/// Longest event this side sends: the parameter length octet allows 255.
-pub const EVENT_MAX: usize = 257;
+/// Longest event this side sends: the Command Complete event of Read Local
+/// Supported Commands, with 70 octets.
+pub const EVENT_MAX: usize = 72;
 
 /// Event code: Disconnection Complete.
 const DISCONNECTION_COMPLETE: u8 = 0x05;
@@ -72,7 +73,10 @@ pub struct Packet {
 
 impl Packet {
     /// The event's octets: code, parameter length and parameters.
-    pub fn bytes(&self) -> &[u8] { self.bytes.get(..self.len).unwrap_or_default() }
+    pub const fn bytes(&self) -> &[u8] { self.bytes.get(..self.len).unwrap_or_default() }
+
+    /// An LE Meta event with the subevent code `subevent`.
+    const fn le(subevent: u8) -> Self { Self::new(LE_META).u8(subevent) }
 
     /// An event with the code `code` and no parameters yet.
     const fn new(code: u8) -> Self {
@@ -80,9 +84,6 @@ impl Packet {
         bytes[0] = code;
         Self { bytes, len: 2 }
     }
-
-    /// An LE Meta event with the subevent code `subevent`.
-    const fn le(subevent: u8) -> Self { Self::new(LE_META).u8(subevent) }
 
     /// Appends `octets`. An event never outgrows its buffer: the longest
     /// this module builds has 70 octets, and a command's return parameters
@@ -137,7 +138,7 @@ pub const fn completed_packets(handle: u16, count: u16) -> Packet {
 /// address on the air. The enhanced event carries our resolvable private
 /// address, if the central connected to one, and the central's, if it was
 /// resolved; zero otherwise (Core, Vol 4, Part E, 7.7.65.10).
-pub fn connection_complete(handle: u16, info: &Info, enhanced: bool) -> Packet {
+pub const fn connection_complete(handle: u16, info: &Info, enhanced: bool) -> Packet {
     let (peer_type, peer) = match info.identity {
         Some(identity) if enhanced => (RESOLVED_PUBLIC.saturating_add(u8::from(identity.random)), identity),
         Some(identity) => (u8::from(identity.random), identity),
@@ -156,11 +157,7 @@ pub fn connection_complete(handle: u16, info: &Info, enhanced: bool) -> Packet {
     } else {
         head
     };
-    with_addresses
-        .u16(info.params.interval)
-        .u16(info.params.latency)
-        .u16(info.params.timeout)
-        .u8(info.central_accuracy)
+    with_addresses.u16(info.params.interval).u16(info.params.latency).u16(info.params.timeout).u8(info.central_accuracy)
 }
 
 /// A connection complete event that reports a failure, such as the end of
@@ -202,7 +199,8 @@ pub const fn disconnection(handle: u16, reason: u8) -> Packet {
 
 /// Encryption Change, v1 or with the key size v2.
 pub const fn encryption_change(status: u8, handle: u16, on: bool, v2: bool) -> Packet {
-    let event = Packet::new(if v2 { ENCRYPTION_CHANGE_V2 } else { ENCRYPTION_CHANGE }).u8(status).u16(handle).u8(u8::from(on));
+    let event =
+        Packet::new(if v2 { ENCRYPTION_CHANGE_V2 } else { ENCRYPTION_CHANGE }).u8(status).u16(handle).u8(u8::from(on));
     if v2 { event.u8(KEY_SIZE) } else { event }
 }
 
@@ -214,9 +212,7 @@ const fn is_private(address: Peer) -> bool {
 }
 
 /// Encryption Key Refresh Complete.
-pub const fn key_refresh(status: u8, handle: u16) -> Packet {
-    Packet::new(KEY_REFRESH_COMPLETE).u8(status).u16(handle)
-}
+pub const fn key_refresh(status: u8, handle: u16) -> Packet { Packet::new(KEY_REFRESH_COMPLETE).u8(status).u16(handle) }
 
 /// LE Long Term Key Request.
 pub const fn ltk_request(handle: u16, rand: [u8; 8], ediv: u16) -> Packet {

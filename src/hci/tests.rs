@@ -202,7 +202,9 @@ fn initialised(shared: &Shared) -> Hci<'_> {
 
 /// The encryption event of a successful start, or with `refresh` of a key
 /// refresh.
-const fn encrypted(refresh: bool) -> crate::link::Event { crate::link::Event::Encryption { on: true, refresh, status: 0 } }
+const fn encrypted(refresh: bool) -> crate::link::Event {
+    crate::link::Event::Encryption { on: true, refresh, status: 0 }
+}
 
 #[test]
 fn the_controller_describes_itself_as_a_peripheral_without_a_public_address() {

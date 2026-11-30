@@ -1,5 +1,7 @@
 //! The HCI commands the controller serves, each mapped onto the link API.
 
+#[cfg(feature = "extended-advertising")]
+use super::MEMORY_FULL;
 use super::{
     DISALLOWED,
     Data,
@@ -11,18 +13,16 @@ use super::{
     event::{self, Packet},
     status,
 };
+#[cfg(feature = "extended-advertising")]
+use crate::{advertiser::DATA_MAX, radio::Phy};
 use crate::{
     advertiser::{Kind, privacy::RESOLVING_LIST_SIZE},
     connection::{FEATURES, VERSION},
     crypto,
-    link::{ACCEPT_LIST_SIZE, ACL_MAX, ACL_OUT_BUFFERS, AdvParams, LENGTH_MAX, ParamRange},
+    link::{ACCEPT_LIST_SIZE, ACL_MAX, ACL_OUT_BUFFERS, AdvParams, Error as LinkError, LENGTH_MAX, ParamRange},
     pdu::{IdentityAddress, Peer},
     rng,
 };
-#[cfg(feature = "extended-advertising")]
-use crate::{advertiser::DATA_MAX, radio::Phy};
-#[cfg(feature = "extended-advertising")]
-use super::MEMORY_FULL;
 
 /// Disconnect.
 const DISCONNECT: u16 = 0x0406;
@@ -171,10 +171,13 @@ const LMP_FEATURES: [u8; 8] = [0, 0, 0, 0, 0x60, 0, 0, 0];
 const SUBVERSION: [u8; 2] = [0, 0];
 /// Own address type: random.
 const OWN_RANDOM: u8 = 0x01;
+/// Own address type: resolvable private address, falling back to the public
+/// address, which the controller does not have and so treats as
+/// [`OWN_PRIVATE_RANDOM`].
+const OWN_PRIVATE_PUBLIC: u8 = 0x02;
 /// Own address type: resolvable private address, falling back to the
-/// random address (0x03), or to the public one (0x02), which the controller
-/// does not have and so treats as 0x03.
-const OWN_PRIVATE: [u8; 2] = [0x02, 0x03];
+/// random address.
+const OWN_PRIVATE_RANDOM: u8 = 0x03;
 
 /// The supported commands: (octet, bit) of each in Read Local Supported
 /// Commands (Core, Vol 4, Part E, 6.27), in the order of the table.
@@ -250,28 +253,13 @@ const ADV_COMMANDS: &[(usize, u8)] = &[
 /// Read Local Supported Commands' bit field.
 const SUPPORTED_COMMANDS: [u8; 64] = supported_commands();
 
-/// The bit field of [`COMMANDS`] and [`ADV_COMMANDS`].
-const fn supported_commands() -> [u8; 64] {
-    let mut octets = [0; 64];
-    let mut lists: &[&[(usize, u8)]] = &[COMMANDS, ADV_COMMANDS];
-    while let Some((&list, more)) = lists.split_first() {
-        let mut rest = list;
-        while let Some((&(octet, bit), tail)) = rest.split_first() {
-            octets[octet] |= 1 << bit;
-            rest = tail;
-        }
-        lists = more;
-    }
-    octets
-}
-
 /// A command's parameters, read front to back. A command with fewer
 /// parameters than it needs is refused with Invalid HCI Command Parameters.
 struct Params<'params>(&'params [u8]);
 
 impl Params<'_> {
     /// The next `N` octets.
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], u8> {
+    const fn array<const N: usize>(&mut self) -> Result<[u8; N], u8> {
         let (&array, rest) = self.0.split_first_chunk::<N>().ok_or(INVALID_PARAMETERS)?;
         self.0 = rest;
         Ok(array)
@@ -287,289 +275,17 @@ impl Params<'_> {
         Ok(Peer::new(address, kind == 1))
     }
 
-    /// The next octet.
-    fn u8(&mut self) -> Result<u8, u8> { self.array::<1>().map(|[octet]| octet) }
-
     /// The next 16-bit value.
     fn u16(&mut self) -> Result<u16, u8> { self.array::<2>().map(u16::from_le_bytes) }
 
     /// The next 64-bit value.
     fn u64(&mut self) -> Result<u64, u8> { self.array::<8>().map(u64::from_le_bytes) }
-}
 
-/// A Command Complete event with only the status.
-const fn done(opcode: u16, status: u8) -> Packet { event::command_complete(opcode, &[status]) }
-
-/// A Command Complete event with the status and the connection handle.
-const fn done_for(opcode: u16, status: u8, handle: u16) -> Packet {
-    let [low, high] = handle.to_le_bytes();
-    event::command_complete(opcode, &[status, low, high])
-}
-
-/// The event of a command that failed with `status`: Command Status for the
-/// commands that complete with an event of their own, Command Complete
-/// otherwise.
-const fn failed(opcode: u16, status: u8) -> Packet {
-    match opcode {
-        DISCONNECT
-        | READ_REMOTE_VERSION
-        | LE_CONNECTION_UPDATE
-        | LE_READ_REMOTE_FEATURES
-        | LE_SET_PHY
-        | LE_ENABLE_ENCRYPTION => event::command_status(opcode, status),
-        _ => done(opcode, status),
-    }
-}
-
-/// The status of a result of the link API.
-const fn status_of(result: Result<(), crate::link::Error>) -> u8 {
-    match result {
-        Ok(()) => SUCCESS,
-        Err(error) => status(error),
-    }
+    /// The next octet.
+    fn u8(&mut self) -> Result<u8, u8> { self.array::<1>().map(|[octet]| octet) }
 }
 
 impl Hci<'_> {
-    /// Runs the command `opcode` with `params` and returns its Command
-    /// Complete or Command Status event; Host Number Of Completed Packets
-    /// has none.
-    pub(super) async fn command(&self, opcode: u16, params: &[u8]) -> Option<Packet> {
-        let mut reader = Params(params);
-        if opcode == RESET {
-            self.link.reset().await;
-            self.reset_state();
-            return Some(done(opcode, SUCCESS));
-        }
-        if opcode == HOST_COMPLETED_PACKETS {
-            return None;
-        }
-        Some(self.run(opcode, &mut reader).unwrap_or_else(|failure| failed(opcode, failure)))
-    }
-
-    /// Runs a command other than Reset and Host Number Of Completed Packets.
-    fn run(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
-        match opcode {
-            DISCONNECT => {
-                let epoch = self.epoch(params.u16()?)?;
-                let reason = params.u8()?;
-                Ok(event::command_status(opcode, status_of(self.link.disconnect(epoch, reason))))
-            },
-            READ_REMOTE_VERSION => {
-                let epoch = self.epoch(params.u16()?)?;
-                Ok(event::command_status(opcode, status_of(self.link.read_remote_version(epoch))))
-            },
-            SET_EVENT_MASK => {
-                let mask = params.u64()?;
-                self.state.lock(|state| state.masks.page1 = mask);
-                Ok(done(opcode, SUCCESS))
-            },
-            SET_EVENT_MASK_2 => {
-                let mask = params.u64()?;
-                self.state.lock(|state| state.masks.page2 = mask);
-                Ok(done(opcode, SUCCESS))
-            },
-            LE_SET_EVENT_MASK => {
-                let mask = params.u64()?;
-                self.state.lock(|state| state.masks.le = mask);
-                Ok(done(opcode, SUCCESS))
-            },
-            // No flow control towards the host: only off is accepted.
-            SET_FLOW_CONTROL => Ok(done(opcode, if params.u8()? == 0 { SUCCESS } else { UNSUPPORTED })),
-            HOST_BUFFER_SIZE => Ok(done(opcode, SUCCESS)),
-            READ_PAYLOAD_TIMEOUT => {
-                let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
-                let timeout = self.link.payload_timeout(epoch).map_err(status)?;
-                let ([low, high], [timeout_low, timeout_high]) = (handle.to_le_bytes(), timeout.to_le_bytes());
-                Ok(event::command_complete(opcode, &[SUCCESS, low, high, timeout_low, timeout_high]))
-            },
-            WRITE_PAYLOAD_TIMEOUT => {
-                let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
-                let timeout = params.u16()?;
-                Ok(done_for(opcode, status_of(self.link.set_payload_timeout(epoch, timeout)), handle))
-            },
-            READ_LOCAL_VERSION => {
-                let [version, company_low, company_high, ..] = VERSION;
-                let [sub_low, sub_high] = SUBVERSION;
-                Ok(event::command_complete(
-                    opcode,
-                    &[SUCCESS, version, sub_low, sub_high, version, company_low, company_high, sub_low, sub_high],
-                ))
-            },
-            READ_LOCAL_COMMANDS => {
-                let mut response = [0; 65];
-                if let Some((first, rest)) = response.split_first_mut() {
-                    *first = SUCCESS;
-                    rest.copy_from_slice(&SUPPORTED_COMMANDS);
-                }
-                Ok(event::command_complete(opcode, &response))
-            },
-            READ_LOCAL_FEATURES => Ok(with_status(opcode, &LMP_FEATURES)),
-            // No public address.
-            READ_BD_ADDR => Ok(with_status(opcode, &[0; 6])),
-            READ_RSSI => {
-                let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
-                let [low, high] = handle.to_le_bytes();
-                let rssi = self.link.rssi(epoch).unwrap_or(127);
-                Ok(event::command_complete(opcode, &[SUCCESS, low, high, rssi.cast_unsigned()]))
-            },
-            LE_READ_BUFFER_SIZE | LE_READ_BUFFER_SIZE_2 => {
-                let [low, high] = ACL_MAX.saturating_cast::<u16>().to_le_bytes();
-                let count: u8 = ACL_OUT_BUFFERS.saturating_cast();
-                if opcode == LE_READ_BUFFER_SIZE {
-                    Ok(event::command_complete(opcode, &[SUCCESS, low, high, count]))
-                } else {
-                    // No isochronous buffers.
-                    Ok(event::command_complete(opcode, &[SUCCESS, low, high, count, 0, 0, 0]))
-                }
-            },
-            LE_READ_LOCAL_FEATURES => Ok(with_status(opcode, &FEATURES)),
-            LE_SET_RANDOM_ADDRESS => {
-                let address = params.array::<6>()?;
-                Ok(done(opcode, status_of(self.link.set_identity(address))))
-            },
-            LE_READ_ACCEPT_LIST_SIZE => Ok(with_status(opcode, &[ACCEPT_LIST_SIZE.saturating_cast()])),
-            LE_CLEAR_ACCEPT_LIST => Ok(done(opcode, status_of(self.link.accept_list_clear()))),
-            LE_ADD_ACCEPT_LIST => {
-                let peer = params.peer()?;
-                Ok(done(opcode, status_of(self.link.accept_list_add(peer))))
-            },
-            LE_REMOVE_ACCEPT_LIST => {
-                let peer = params.peer()?;
-                Ok(done(opcode, status_of(self.link.accept_list_remove(peer))))
-            },
-            LE_CONNECTION_UPDATE => {
-                let epoch = self.epoch(params.u16()?)?;
-                let range = range(params)?;
-                Ok(event::command_status(opcode, status_of(self.link.request_params(epoch, range))))
-            },
-            LE_READ_REMOTE_FEATURES => {
-                let epoch = self.epoch(params.u16()?)?;
-                Ok(event::command_status(opcode, status_of(self.link.read_remote_features(epoch))))
-            },
-            LE_ENCRYPT => Ok(encrypt(opcode, params)?),
-            LE_RAND => {
-                let mut random = [0; 8];
-                rng::fill(&mut random);
-                Ok(with_status(opcode, &random))
-            },
-            // Only a central starts the encryption.
-            LE_ENABLE_ENCRYPTION => Err(DISALLOWED),
-            LE_LTK_REPLY => {
-                let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
-                let mut key = params.array::<16>()?;
-                let result = self.link.ltk_reply(epoch, Some(key));
-                crypto::wipe(&mut key);
-                Ok(done_for(opcode, status_of(result), handle))
-            },
-            LE_LTK_NEGATIVE_REPLY => {
-                let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
-                Ok(done_for(opcode, status_of(self.link.ltk_reply(epoch, None)), handle))
-            },
-            LE_PARAMS_REPLY => {
-                let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
-                let range = range(params)?;
-                Ok(done_for(opcode, status_of(self.link.reply_params(epoch, Ok(range))), handle))
-            },
-            LE_PARAMS_NEGATIVE_REPLY => {
-                let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
-                let reason = params.u8()?;
-                Ok(done_for(opcode, status_of(self.link.reply_params(epoch, Err(reason))), handle))
-            },
-            LE_SET_DATA_LENGTH => {
-                let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
-                let (octets, time) = (params.u16()?, params.u16()?);
-                Ok(done_for(opcode, status_of(self.link.set_data_length(epoch, octets, time)), handle))
-            },
-            LE_READ_SUGGESTED_LENGTH => {
-                let [octets, time] = self.link.suggested_length();
-                let ([octets_low, octets_high], [time_low, time_high]) = (octets.to_le_bytes(), time.to_le_bytes());
-                Ok(event::command_complete(opcode, &[SUCCESS, octets_low, octets_high, time_low, time_high]))
-            },
-            LE_WRITE_SUGGESTED_LENGTH => {
-                let (octets, time) = (params.u16()?, params.u16()?);
-                Ok(done(opcode, status_of(self.link.set_suggested_length(octets, time))))
-            },
-            LE_READ_MAX_LENGTH => {
-                let [octets, time] = LENGTH_MAX;
-                let ([octets_low, octets_high], [time_low, time_high]) = (octets.to_le_bytes(), time.to_le_bytes());
-                Ok(event::command_complete(
-                    opcode,
-                    &[SUCCESS, octets_low, octets_high, time_low, time_high, octets_low, octets_high, time_low, time_high],
-                ))
-            },
-            LE_ADD_RESOLVING_LIST => {
-                let identity = IdentityAddress::new(params.peer()?).ok_or(INVALID_PARAMETERS)?;
-                let mut peer_irk = params.array::<16>()?;
-                let mut local_irk = params.array::<16>()?;
-                let result = self.link.add_peer(identity.peer(), peer_irk, local_irk);
-                crypto::wipe(&mut peer_irk);
-                crypto::wipe(&mut local_irk);
-                Ok(done(opcode, status_of(result)))
-            },
-            LE_REMOVE_RESOLVING_LIST => {
-                let peer = params.peer()?;
-                Ok(done(opcode, status_of(self.link.remove_peer(peer))))
-            },
-            LE_CLEAR_RESOLVING_LIST => Ok(done(opcode, status_of(self.link.clear_peers()))),
-            LE_READ_RESOLVING_LIST_SIZE => Ok(with_status(opcode, &[RESOLVING_LIST_SIZE.saturating_cast()])),
-            LE_SET_RESOLUTION => {
-                let enable = params.u8()?;
-                if enable > 1 {
-                    return Err(INVALID_PARAMETERS);
-                }
-                Ok(done(opcode, status_of(self.link.set_address_resolution(enable == 1))))
-            },
-            LE_SET_RPA_TIMEOUT => {
-                let seconds = params.u16()?;
-                Ok(done(opcode, status_of(self.link.set_rpa_timeout(seconds))))
-            },
-            LE_SET_PRIVACY_MODE => {
-                let peer = params.peer()?;
-                let mode = params.u8()?;
-                if mode > 1 {
-                    return Err(INVALID_PARAMETERS);
-                }
-                // A peer the resolving list does not hold is an unknown
-                // identifier (Core, Vol 4, Part E, 7.8.77).
-                let result = self.link.set_privacy_mode(peer, mode == 1).map_err(|error| match error {
-                    crate::link::Error::Invalid => crate::link::Error::Gone,
-                    other => other,
-                });
-                Ok(done(opcode, status_of(result)))
-            },
-            LE_READ_PHY => {
-                let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
-                let [rx, tx] = self.link.phy(epoch).map_err(status)?;
-                let [low, high] = handle.to_le_bytes();
-                Ok(event::command_complete(opcode, &[SUCCESS, low, high, tx, rx]))
-            },
-            LE_SET_DEFAULT_PHY => {
-                let (all, tx, rx) = (params.u8()?, params.u8()?, params.u8()?);
-                let (tx, rx) = preferences(all, tx, rx);
-                Ok(done(opcode, status_of(self.link.set_default_phy(tx, rx))))
-            },
-            LE_SET_PHY => {
-                let epoch = self.epoch(params.u16()?)?;
-                let (all, tx, rx) = (params.u8()?, params.u8()?, params.u8()?);
-                // The coding this side sends with on LE Coded is the link
-                // layer's own choice (`Link::set_coding`), for new links.
-                _ = params.u16()?;
-                let (tx, rx) = preferences(all, tx, rx);
-                Ok(event::command_status(opcode, status_of(self.link.set_phy(epoch, tx, rx))))
-            },
-            _ => self.advertising(opcode, params),
-        }
-    }
-
     /// Runs a legacy advertising command.
     #[cfg(not(feature = "extended-advertising"))]
     fn advertising(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
@@ -708,10 +424,284 @@ impl Hci<'_> {
         })
     }
 
+    /// Runs the command `opcode` with `params` and returns its Command
+    /// Complete or Command Status event; Host Number Of Completed Packets
+    /// has none.
+    pub(super) async fn command(&self, opcode: u16, params: &[u8]) -> Option<Packet> {
+        let mut reader = Params(params);
+        if opcode == RESET {
+            self.link.reset().await;
+            self.reset_state();
+            return Some(done(opcode, SUCCESS));
+        }
+        if opcode == HOST_COMPLETED_PACKETS {
+            return None;
+        }
+        Some(self.run(opcode, &mut reader).unwrap_or_else(|failure| failed(opcode, failure)))
+    }
+
     /// Refuses a handle other than the advertising set's.
     #[cfg(feature = "extended-advertising")]
     fn known_set(&self, handle: u8) -> Result<(), u8> {
         if self.state.lock(|state| state.set) == Some(handle) { Ok(()) } else { Err(UNKNOWN_SET) }
+    }
+
+    /// Runs an LE command of the controller and the link: buffers,
+    /// features, addresses, the accept list, the connection's procedures and
+    /// its keys.
+    fn le(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
+        match opcode {
+            LE_READ_BUFFER_SIZE | LE_READ_BUFFER_SIZE_2 => {
+                let [low, high] = ACL_MAX.saturating_cast::<u16>().to_le_bytes();
+                let count: u8 = ACL_OUT_BUFFERS.saturating_cast();
+                if opcode == LE_READ_BUFFER_SIZE {
+                    Ok(event::command_complete(opcode, &[SUCCESS, low, high, count]))
+                } else {
+                    // No isochronous buffers.
+                    Ok(event::command_complete(opcode, &[SUCCESS, low, high, count, 0, 0, 0]))
+                }
+            },
+            LE_READ_LOCAL_FEATURES => Ok(with_status(opcode, &FEATURES)),
+            LE_SET_RANDOM_ADDRESS => {
+                let address = params.array::<6>()?;
+                Ok(done(opcode, status_of(self.link.set_identity(address))))
+            },
+            LE_READ_ACCEPT_LIST_SIZE => Ok(with_status(opcode, &[ACCEPT_LIST_SIZE.saturating_cast()])),
+            LE_CLEAR_ACCEPT_LIST => Ok(done(opcode, status_of(self.link.accept_list_clear()))),
+            LE_ADD_ACCEPT_LIST => {
+                let peer = params.peer()?;
+                Ok(done(opcode, status_of(self.link.accept_list_add(peer))))
+            },
+            LE_REMOVE_ACCEPT_LIST => {
+                let peer = params.peer()?;
+                Ok(done(opcode, status_of(self.link.accept_list_remove(peer))))
+            },
+            LE_CONNECTION_UPDATE => {
+                let epoch = self.epoch(params.u16()?)?;
+                let range = range(params)?;
+                Ok(event::command_status(opcode, status_of(self.link.request_params(epoch, range))))
+            },
+            LE_READ_REMOTE_FEATURES => {
+                let epoch = self.epoch(params.u16()?)?;
+                Ok(event::command_status(opcode, status_of(self.link.read_remote_features(epoch))))
+            },
+            LE_ENCRYPT => Ok(encrypt(opcode, params)?),
+            LE_RAND => {
+                let mut random = [0; 8];
+                rng::fill(&mut random);
+                Ok(with_status(opcode, &random))
+            },
+            // Only a central starts the encryption.
+            LE_ENABLE_ENCRYPTION => Err(DISALLOWED),
+            LE_LTK_REPLY => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let mut key = params.array::<16>()?;
+                let result = self.link.ltk_reply(epoch, Some(key));
+                crypto::wipe(&mut key);
+                Ok(done_for(opcode, status_of(result), handle))
+            },
+            LE_LTK_NEGATIVE_REPLY => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                Ok(done_for(opcode, status_of(self.link.ltk_reply(epoch, None)), handle))
+            },
+            LE_PARAMS_REPLY => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let range = range(params)?;
+                Ok(done_for(opcode, status_of(self.link.reply_params(epoch, Ok(range))), handle))
+            },
+            LE_PARAMS_NEGATIVE_REPLY => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let reason = params.u8()?;
+                Ok(done_for(opcode, status_of(self.link.reply_params(epoch, Err(reason))), handle))
+            },
+            _ => self.le_link(opcode, params),
+        }
+    }
+
+    /// Runs an LE command of data length, privacy and PHY.
+    fn le_link(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
+        match opcode {
+            LE_SET_DATA_LENGTH => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let (octets, time) = (params.u16()?, params.u16()?);
+                Ok(done_for(opcode, status_of(self.link.set_data_length(epoch, octets, time)), handle))
+            },
+            LE_READ_SUGGESTED_LENGTH => {
+                let [octets, time] = self.link.suggested_length();
+                let ([octets_low, octets_high], [time_low, time_high]) = (octets.to_le_bytes(), time.to_le_bytes());
+                Ok(event::command_complete(opcode, &[SUCCESS, octets_low, octets_high, time_low, time_high]))
+            },
+            LE_WRITE_SUGGESTED_LENGTH => {
+                let (octets, time) = (params.u16()?, params.u16()?);
+                Ok(done(opcode, status_of(self.link.set_suggested_length(octets, time))))
+            },
+            LE_READ_MAX_LENGTH => {
+                let [octets, time] = LENGTH_MAX;
+                let ([octets_low, octets_high], [time_low, time_high]) = (octets.to_le_bytes(), time.to_le_bytes());
+                Ok(event::command_complete(opcode, &[
+                    SUCCESS,
+                    octets_low,
+                    octets_high,
+                    time_low,
+                    time_high,
+                    octets_low,
+                    octets_high,
+                    time_low,
+                    time_high,
+                ]))
+            },
+            LE_ADD_RESOLVING_LIST => {
+                let identity = IdentityAddress::new(params.peer()?).ok_or(INVALID_PARAMETERS)?;
+                let mut peer_irk = params.array::<16>()?;
+                let mut local_irk = params.array::<16>()?;
+                let result = self.link.add_peer(identity.peer(), peer_irk, local_irk);
+                crypto::wipe(&mut peer_irk);
+                crypto::wipe(&mut local_irk);
+                Ok(done(opcode, status_of(result)))
+            },
+            LE_REMOVE_RESOLVING_LIST => {
+                let peer = params.peer()?;
+                Ok(done(opcode, status_of(self.link.remove_peer(peer))))
+            },
+            LE_CLEAR_RESOLVING_LIST => Ok(done(opcode, status_of(self.link.clear_peers()))),
+            LE_READ_RESOLVING_LIST_SIZE => Ok(with_status(opcode, &[RESOLVING_LIST_SIZE.saturating_cast()])),
+            LE_SET_RESOLUTION => {
+                let enable = params.u8()?;
+                if enable > 1 {
+                    return Err(INVALID_PARAMETERS);
+                }
+                Ok(done(opcode, status_of(self.link.set_address_resolution(enable == 1))))
+            },
+            LE_SET_RPA_TIMEOUT => {
+                let seconds = params.u16()?;
+                Ok(done(opcode, status_of(self.link.set_rpa_timeout(seconds))))
+            },
+            LE_SET_PRIVACY_MODE => {
+                let peer = params.peer()?;
+                let mode = params.u8()?;
+                if mode > 1 {
+                    return Err(INVALID_PARAMETERS);
+                }
+                // A peer the resolving list does not hold is an unknown
+                // identifier (Core, Vol 4, Part E, 7.8.77).
+                let result = self.link.set_privacy_mode(peer, mode == 1).map_err(|error| match error {
+                    LinkError::Invalid => LinkError::Gone,
+                    other @ (LinkError::Disallowed
+                    | LinkError::Full
+                    | LinkError::Gone
+                    | LinkError::Unsupported
+                    | LinkError::UnsupportedRemote) => other,
+                });
+                Ok(done(opcode, status_of(result)))
+            },
+            LE_READ_PHY => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let [rx, tx] = self.link.phy(epoch).map_err(status)?;
+                let [low, high] = handle.to_le_bytes();
+                Ok(event::command_complete(opcode, &[SUCCESS, low, high, tx, rx]))
+            },
+            LE_SET_DEFAULT_PHY => {
+                let (all, tx, rx) = (params.u8()?, params.u8()?, params.u8()?);
+                let (tx_phys, rx_phys) = preferences(all, tx, rx);
+                Ok(done(opcode, status_of(self.link.set_default_phy(tx_phys, rx_phys))))
+            },
+            LE_SET_PHY => {
+                let epoch = self.epoch(params.u16()?)?;
+                let (all, tx, rx) = (params.u8()?, params.u8()?, params.u8()?);
+                // The coding this side sends with on LE Coded is the link
+                // layer's own choice (`Link::set_coding`), for new links.
+                _ = params.u16()?;
+                let (tx_phys, rx_phys) = preferences(all, tx, rx);
+                Ok(event::command_status(opcode, status_of(self.link.set_phy(epoch, tx_phys, rx_phys))))
+            },
+            _ => self.advertising(opcode, params),
+        }
+    }
+
+    /// Runs a command other than Reset and Host Number Of Completed Packets.
+    fn run(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
+        match opcode {
+            DISCONNECT => {
+                let epoch = self.epoch(params.u16()?)?;
+                let reason = params.u8()?;
+                Ok(event::command_status(opcode, status_of(self.link.disconnect(epoch, reason))))
+            },
+            READ_REMOTE_VERSION => {
+                let epoch = self.epoch(params.u16()?)?;
+                Ok(event::command_status(opcode, status_of(self.link.read_remote_version(epoch))))
+            },
+            SET_EVENT_MASK => {
+                let mask = params.u64()?;
+                self.state.lock(|state| state.masks.page1 = mask);
+                Ok(done(opcode, SUCCESS))
+            },
+            SET_EVENT_MASK_2 => {
+                let mask = params.u64()?;
+                self.state.lock(|state| state.masks.page2 = mask);
+                Ok(done(opcode, SUCCESS))
+            },
+            LE_SET_EVENT_MASK => {
+                let mask = params.u64()?;
+                self.state.lock(|state| state.masks.le = mask);
+                Ok(done(opcode, SUCCESS))
+            },
+            // No flow control towards the host: only off is accepted.
+            SET_FLOW_CONTROL => Ok(done(opcode, if params.u8()? == 0 { SUCCESS } else { UNSUPPORTED })),
+            HOST_BUFFER_SIZE => Ok(done(opcode, SUCCESS)),
+            READ_PAYLOAD_TIMEOUT => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let timeout = self.link.payload_timeout(epoch).map_err(status)?;
+                let ([low, high], [timeout_low, timeout_high]) = (handle.to_le_bytes(), timeout.to_le_bytes());
+                Ok(event::command_complete(opcode, &[SUCCESS, low, high, timeout_low, timeout_high]))
+            },
+            WRITE_PAYLOAD_TIMEOUT => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let timeout = params.u16()?;
+                Ok(done_for(opcode, status_of(self.link.set_payload_timeout(epoch, timeout)), handle))
+            },
+            READ_LOCAL_VERSION => {
+                let [version, company_low, company_high, ..] = VERSION;
+                let [sub_low, sub_high] = SUBVERSION;
+                Ok(event::command_complete(opcode, &[
+                    SUCCESS,
+                    version,
+                    sub_low,
+                    sub_high,
+                    version,
+                    company_low,
+                    company_high,
+                    sub_low,
+                    sub_high,
+                ]))
+            },
+            READ_LOCAL_COMMANDS => {
+                let mut response = [0; 65];
+                if let Some((first, rest)) = response.split_first_mut() {
+                    *first = SUCCESS;
+                    rest.copy_from_slice(&SUPPORTED_COMMANDS);
+                }
+                Ok(event::command_complete(opcode, &response))
+            },
+            READ_LOCAL_FEATURES => Ok(with_status(opcode, &LMP_FEATURES)),
+            // No public address.
+            READ_BD_ADDR => Ok(with_status(opcode, &[0; 6])),
+            READ_RSSI => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let [low, high] = handle.to_le_bytes();
+                let rssi = self.link.rssi(epoch).unwrap_or(127);
+                Ok(event::command_complete(opcode, &[SUCCESS, low, high, rssi.cast_unsigned()]))
+            },
+            _ => self.le(opcode, params),
+        }
     }
 
     /// LE Set Extended Advertising Data: whole, or in fragments while the
@@ -820,8 +810,8 @@ impl Hci<'_> {
     /// Starts advertising with the parameters and data the host set, or
     /// gives the reason it does not start.
     fn start_advertising(&self) -> u8 {
-        let (params, adv, scan) = self.state.lock(|state| (state.adv_params, state.adv_data, state.scan_data));
-        let Some(params) = params else { return DISALLOWED };
+        let (set, adv, scan) = self.state.lock(|state| (state.adv_params, state.adv_data, state.scan_data));
+        let Some(params) = set else { return DISALLOWED };
         let result = self.link.advertise(&params, adv.get(), scan.get());
         if result.is_ok() {
             self.state.lock(|state| state.adv_enabled = true);
@@ -849,10 +839,10 @@ fn encrypt(opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
 
 /// Whether the own address type asks for a resolvable private address: 0x01
 /// does not, 0x02 and 0x03 do; the public address 0x00 does not exist.
-fn own_private(kind: u8) -> Result<bool, u8> {
+const fn own_private(kind: u8) -> Result<bool, u8> {
     match kind {
         OWN_RANDOM => Ok(false),
-        _ if OWN_PRIVATE.contains(&kind) => Ok(true),
+        OWN_PRIVATE_PUBLIC | OWN_PRIVATE_RANDOM => Ok(true),
         _ => Err(INVALID_PARAMETERS),
     }
 }
@@ -886,7 +876,7 @@ fn range(params: &mut Params<'_>) -> Result<ParamRange, u8> {
 }
 
 /// A Command Complete event with status success and `values`.
-fn with_status(opcode: u16, values: &[u8]) -> Packet {
+const fn with_status(opcode: u16, values: &[u8]) -> Packet {
     let mut response = [0; 33];
     let len = values.len().saturating_add(1);
     if let Some((first, rest)) = response.get_mut(..len).and_then(<[u8]>::split_first_mut) {
@@ -894,4 +884,53 @@ fn with_status(opcode: u16, values: &[u8]) -> Packet {
         rest.copy_from_slice(values);
     }
     event::command_complete(opcode, response.get(..len).unwrap_or_default())
+}
+
+/// A Command Complete event with only the status.
+const fn done(opcode: u16, status: u8) -> Packet { event::command_complete(opcode, &[status]) }
+
+/// A Command Complete event with the status and the connection handle.
+const fn done_for(opcode: u16, status: u8, handle: u16) -> Packet {
+    let [low, high] = handle.to_le_bytes();
+    event::command_complete(opcode, &[status, low, high])
+}
+
+/// The event of a command that failed with `status`: Command Status for the
+/// commands that complete with an event of their own, Command Complete
+/// otherwise.
+const fn failed(opcode: u16, status: u8) -> Packet {
+    match opcode {
+        DISCONNECT
+        | READ_REMOTE_VERSION
+        | LE_CONNECTION_UPDATE
+        | LE_READ_REMOTE_FEATURES
+        | LE_SET_PHY
+        | LE_ENABLE_ENCRYPTION => event::command_status(opcode, status),
+        _ => done(opcode, status),
+    }
+}
+
+/// The status of a result of the link API.
+const fn status_of(result: Result<(), LinkError>) -> u8 {
+    match result {
+        Ok(()) => SUCCESS,
+        Err(error) => status(error),
+    }
+}
+
+/// The bit field of [`COMMANDS`] and [`ADV_COMMANDS`].
+const fn supported_commands() -> [u8; 64] {
+    let mut octets = [0; 64];
+    let mut lists: &[&[(usize, u8)]] = &[COMMANDS, ADV_COMMANDS];
+    while let Some((&list, more)) = lists.split_first() {
+        let mut rest = list;
+        while let Some((&(octet, bit), tail)) = rest.split_first() {
+            if let Some(target) = octets.get_mut(octet) {
+                *target |= 1 << bit;
+            }
+            rest = tail;
+        }
+        lists = more;
+    }
+    octets
 }

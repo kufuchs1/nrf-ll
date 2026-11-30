@@ -110,6 +110,7 @@ use crate::{
 #[cfg(feature = "extended-advertising")]
 use core::ops::{AsyncFnMut, ControlFlow};
 use core::{
+    future::pending,
     mem,
     sync::atomic::{AtomicBool, AtomicI8, Ordering},
 };
@@ -1812,6 +1813,21 @@ impl<'shared> Link<'shared> {
         Some(planned.resolve())
     }
 
+    /// Waits until an event waits, a received fragment waits if `acl`, or
+    /// the link layer took a fragment for the air or the central
+    /// acknowledged some: what [`crate::hci`] reports next may have changed.
+    pub(crate) async fn output_changed(self, acl: bool) {
+        let fragment = async {
+            if acl {
+                self.shared.acl_in.ready_to_receive().await;
+            } else {
+                pending::<()>().await;
+            }
+        };
+        let event = self.shared.events.ready_to_receive();
+        _ = select(select(event, fragment), self.shared.tx_room.wait()).await;
+    }
+
     /// The authenticated payload timeout of the link in units of 10 ms.
     ///
     /// # Errors
@@ -2215,6 +2231,20 @@ impl<'shared> Link<'shared> {
         }
     }
 
+    /// The data length new links start with: payload octets and time.
+    pub(crate) fn suggested_length(self) -> [u16; 2] { self.shared.state.lock(|state| state.suggested_length) }
+
+    /// Takes the next received fragment, if one waits, as [`Self::try_next`]
+    /// does for fragments: the link layer then counts it as read.
+    pub(crate) fn try_acl(self) -> Option<AclIn> {
+        let received = self.shared.acl_in.try_receive().ok()?;
+        self.shared.acl_taken.signal(());
+        Some(received)
+    }
+
+    /// Takes the next event, if one waits.
+    pub(crate) fn try_event(self) -> Option<Event> { self.shared.events.try_receive().ok() }
+
     /// The next event or received fragment, if one waits; a fragment goes
     /// into `acl`.
     #[inline]
@@ -2253,35 +2283,6 @@ impl<'shared> Link<'shared> {
         self.shared.wakeup.signal(());
         Ok(())
     }
-
-    /// Takes the next received fragment, if one waits, as [`Self::try_next`]
-    /// does for fragments: the link layer then counts it as read.
-    pub(crate) fn try_acl(&self) -> Option<AclIn> {
-        let received = self.shared.acl_in.try_receive().ok()?;
-        self.shared.acl_taken.signal(());
-        Some(received)
-    }
-
-    /// Takes the next event, if one waits.
-    pub(crate) fn try_event(&self) -> Option<Event> { self.shared.events.try_receive().ok() }
-
-    /// Waits until an event waits, a received fragment waits if `acl`, or
-    /// the link layer took a fragment for the air or the central
-    /// acknowledged some: what [`crate::hci`] reports next may have changed.
-    pub(crate) async fn output_changed(&self, acl: bool) {
-        let fragment = async {
-            if acl {
-                self.shared.acl_in.ready_to_receive().await;
-            } else {
-                core::future::pending::<()>().await;
-            }
-        };
-        let event = self.shared.events.ready_to_receive();
-        _ = select(select(event, fragment), self.shared.tx_room.wait()).await;
-    }
-
-    /// The data length new links start with: payload octets and time.
-    pub(crate) fn suggested_length(&self) -> [u16; 2] { self.shared.state.lock(|state| state.suggested_length) }
 
     /// Free places for fragments towards the air.
     #[inline]

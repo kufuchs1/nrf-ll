@@ -70,9 +70,6 @@ mod log;
 #[cfg(test)]
 #[macro_use]
 mod test_assert;
-/// Software AES-128 in place of the ECB, for the tests.
-#[cfg(test)]
-mod test_aes;
 /// Connectable advertising.
 pub mod advertiser;
 /// Data channel map and channel selection.
@@ -93,10 +90,10 @@ pub mod connection;
 pub mod controller;
 /// Link encryption, and AES-128 on the ECB.
 pub mod crypto;
-/// Radio executor progress monitoring.
-pub mod health;
 /// The in-process HCI transport for `bt-hci` and `TrouBLE`.
 pub mod hci;
+/// Radio executor progress monitoring.
+pub mod health;
 /// The typed interface between the link layer and the host.
 pub mod link;
 /// Flash maintenance while disconnected.
@@ -111,6 +108,9 @@ pub mod radio;
 pub mod rng;
 /// Sleeping on peripheral events.
 mod sleep;
+/// Software AES-128 in place of the ECB, for the tests.
+#[cfg(test)]
+mod test_aes;
 
 /// The PPI channels of the link layer on the nRF52 chips: those of the clock,
 /// the turnaround and the CCM.

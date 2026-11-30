@@ -878,9 +878,7 @@ fn a_planned_event_converts_to_the_host_time_both_ways() {
 
 /// Software AES-128 in place of the ECB.
 #[cfg(feature = "directed-advertising")]
-fn software(key: [u8; 16], block: [u8; 16]) -> [u8; 16] {
-    crate::test_aes::software(key, block)
-}
+fn software(key: [u8; 16], block: [u8; 16]) -> [u8; 16] { crate::test_aes::software(key, block) }
 
 #[cfg(feature = "directed-advertising")]
 #[test]

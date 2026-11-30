@@ -134,8 +134,8 @@ pub const HFXO_DEBOUNCE: Option<(usize, u32)> = Some((0x4000_0528, 0x40));
 /// specification gives the fast ramp-up on LE 1M alone and no ready time on
 /// LE 2M at all, and Zephyr's 40.3 us on LE 2M (`_2M_FAST_NS` 40300) is its
 /// own empirical value. With 40 us, the nRF52832's, a device on hardware
-/// never received an `AUX_CONNECT_REQ` on LE 2M, the one reception that follows a
-/// packet of ours by one interframe space with its turnaround timed to the
+/// never received an `AUX_CONNECT_REQ` on LE 2M, the one reception that follows
+/// a packet of ours by one interframe space with its turnaround timed to the
 /// microsecond, while every reception after a timed start with tens of
 /// microseconds to spare and every reception on LE 1M worked. With 100 us
 /// the turnaround on LE 2M enables the receiver 41 us after the END of our

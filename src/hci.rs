@@ -72,39 +72,35 @@ mod command;
 mod drivers;
 /// The events in their wire form.
 mod event;
-#[cfg(test)]
-mod tests;
+#[cfg(test)] mod tests;
 
-use crate::link::{
-    ACL_MAX,
-    AclIn,
-    AdvParams,
-    Epoch,
-    Event,
-    Link,
-    Shared,
+use crate::{
+    advertiser::DATA_MAX,
+    link::{ACL_MAX, AclIn, AdvParams, Epoch, Error as LinkError, Event, Link, Shared},
 };
 use bt_hci::{
     PacketKind,
     ReadHciError,
     transport::{PacketToController, PacketToHost, Transport},
 };
-use core::convert::Infallible;
+use core::{
+    convert::Infallible,
+    error::Error as CoreError,
+    fmt::{self, Display, Formatter},
+};
 use embassy_sync::{
     blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
     channel::Channel,
 };
+use embedded_io::{Error as IoError, ErrorKind, ErrorType};
 use event::{EVENT_MAX, Packet};
 
 /// The ACL data header: handle with flags, and length.
 const ACL_HEADER_LEN: usize = 4;
 /// Largest packet in either direction: an event, or an ACL header with
 /// [`ACL_MAX`] octets.
-const PACKET_MAX: usize = if EVENT_MAX > ACL_HEADER_LEN.strict_add(ACL_MAX) {
-    EVENT_MAX
-} else {
-    ACL_HEADER_LEN.strict_add(ACL_MAX)
-};
+const PACKET_MAX: usize =
+    if EVENT_MAX > ACL_HEADER_LEN.strict_add(ACL_MAX) { EVENT_MAX } else { ACL_HEADER_LEN.strict_add(ACL_MAX) };
 /// The connection handle in the first two octets of an ACL packet.
 const HANDLE_MASK: u16 = 0x0FFF;
 /// Highest connection handle (Core, Vol 4, Part E, 5.4.2).
@@ -178,52 +174,49 @@ const LE_MASK_DEFAULT: u64 = 0x1F;
 /// a packet the host's buffer cannot take, which `bt-hci` reports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-#[non_exhaustive]
-pub enum Error {
-    /// A packet did not fit the buffer it was read into.
-    Read(ReadHciError<Infallible>),
-}
+pub struct ReadError(ReadHciError<Infallible>);
 
-impl From<ReadHciError<Infallible>> for Error {
+impl From<ReadHciError<Infallible>> for ReadError {
     #[inline]
-    fn from(error: ReadHciError<Infallible>) -> Self { Self::Read(error) }
+    fn from(error: ReadHciError<Infallible>) -> Self { Self(error) }
 }
 
-impl embedded_io::Error for Error {
+impl IoError for ReadError {
     #[inline]
-    fn kind(&self) -> embedded_io::ErrorKind {
-        match *self {
-            Self::Read(ref error) => embedded_io::Error::kind(error),
-        }
-    }
+    fn kind(&self) -> ErrorKind { IoError::kind(&self.0) }
 }
 
-impl core::fmt::Display for Error {
+impl Display for ReadError {
     #[inline]
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match *self {
-            Self::Read(ref error) => core::fmt::Display::fmt(error, formatter),
-        }
-    }
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { Display::fmt(&self.0, f) }
 }
 
-impl core::error::Error for Error {}
+impl CoreError for ReadError {
+    #[inline]
+    fn cause(&self) -> Option<&dyn CoreError> { self.source() }
+
+    #[inline]
+    fn description(&self) -> &'static str { "HCI packet does not fit the buffer" }
+
+    #[inline]
+    fn source(&self) -> Option<&(dyn CoreError + 'static)> { Some(&self.0) }
+}
 
 /// Advertising data or scan response data as the host set it.
 #[derive(Clone, Copy)]
 struct Data {
     /// The octets.
-    bytes: [u8; crate::advertiser::DATA_MAX],
+    bytes: [u8; DATA_MAX],
     /// Octets used.
     len:   usize,
 }
 
 impl Data {
     /// No data.
-    const EMPTY: Self = Self { bytes: [0; crate::advertiser::DATA_MAX], len: 0 };
+    const EMPTY: Self = Self { bytes: [0; DATA_MAX], len: 0 };
 
     /// Appends `octets`, or returns false if they do not fit.
-    fn append(&mut self, octets: &[u8]) -> bool {
+    const fn append(&mut self, octets: &[u8]) -> bool {
         let end = self.len.saturating_add(octets.len());
         let Some(target) = self.bytes.get_mut(self.len..end) else { return false };
         target.copy_from_slice(octets);
@@ -232,7 +225,7 @@ impl Data {
     }
 
     /// The octets used.
-    fn get(&self) -> &[u8] { self.bytes.get(..self.len).unwrap_or_default() }
+    const fn get(&self) -> &[u8] { self.bytes.get(..self.len).unwrap_or_default() }
 }
 
 /// The link the host knows of.
@@ -269,9 +262,6 @@ impl Masks {
     /// The masks after a reset.
     const DEFAULT: Self = Self { le: LE_MASK_DEFAULT, page1: MASK_DEFAULT, page2: 0 };
 
-    /// Whether the LE Meta event and the LE event `bit` are unmasked.
-    const fn le(self, bit: u64) -> bool { self.page1 & MASK_LE_META != 0 && self.le & bit != 0 }
-
     /// Whether the connection complete events are reported, and whether as
     /// the enhanced one.
     const fn connection(self) -> Option<bool> {
@@ -283,14 +273,17 @@ impl Masks {
             None
         }
     }
+
+    /// Whether the LE Meta event and the LE event `bit` are unmasked.
+    const fn le(self, bit: u64) -> bool { self.page1 & MASK_LE_META != 0 && self.le & bit != 0 }
 }
 
 /// The transport's state.
 struct State {
-    /// Whether the host enabled advertising.
-    adv_enabled: bool,
     /// The advertising data.
     adv_data:    Data,
+    /// Whether the host enabled advertising.
+    adv_enabled: bool,
     /// The advertising parameters, once set.
     adv_params:  Option<AdvParams>,
     /// A second event that one event of the link layer gave.
@@ -319,8 +312,8 @@ impl State {
     /// The state after power-on or a reset.
     const fn new() -> Self {
         Self {
-            adv_enabled: false,
             adv_data: Data::EMPTY,
+            adv_enabled: false,
             adv_params: None,
             extra: None,
             link: None,
@@ -354,80 +347,6 @@ pub struct Hci<'shared> {
 }
 
 impl<'shared> Hci<'shared> {
-    /// The epoch of the link with `handle`, if the host knows of it.
-    fn epoch(&self, handle: u16) -> Result<Epoch, u8> {
-        self.state.lock(|state| {
-            state.link.filter(|link| link.reported && link.handle == handle).map(|link| link.epoch).ok_or(UNKNOWN_CONNECTION)
-        })
-    }
-
-    /// The event for the link layer's `event`, if the host is to learn of
-    /// it; answers what the host masked.
-    fn event(&self, event: Event) -> Option<Packet> {
-        let (masks, link) = self.state.lock(|state| (state.masks, state.link));
-        if let Event::Connected(epoch) = event {
-            return self.connected(epoch);
-        }
-        if event == Event::AdvertisingTimeout {
-            return self.advertising_timeout(masks);
-        }
-        let current = link.filter(|link| link.reported)?;
-        let handle = current.handle;
-        match event {
-            Event::AdvertisingTimeout | Event::Connected(_) => None,
-            Event::DataLength(lengths) => masks.le(LE_MASK_DATA_LENGTH).then(|| event::data_length(handle, lengths)),
-            Event::Disconnected(reason) => {
-                self.state.lock(|state| state.link = None);
-                (masks.page1 & MASK_DISCONNECTION != 0).then(|| event::disconnection(handle, reason))
-            },
-            Event::Encryption { on, refresh, status } => {
-                if refresh && status == SUCCESS {
-                    return (masks.page1 & MASK_KEY_REFRESH != 0).then(|| event::key_refresh(status, handle));
-                }
-                // As Zephyr: a link that did not come out encrypted without an
-                // error of its own reports Unspecified Error.
-                let reported = if status != SUCCESS || on { status } else { UNSPECIFIED };
-                if masks.page2 & MASK2_ENCRYPTION_CHANGE_V2 != 0 {
-                    Some(event::encryption_change(reported, handle, on, true))
-                } else {
-                    (masks.page1 & MASK_ENCRYPTION_CHANGE != 0)
-                        .then(|| event::encryption_change(reported, handle, on, false))
-                }
-            },
-            Event::LtkRequest { ediv, rand } => {
-                if masks.le(LE_MASK_LTK_REQUEST) {
-                    return Some(event::ltk_request(handle, rand, ediv));
-                }
-                // A host that does not want key requests has no keys.
-                _ = self.link.ltk_reply(current.epoch, None);
-                None
-            },
-            Event::ParamsRequested(range) => {
-                if masks.le(LE_MASK_PARAMS_REQUEST) {
-                    return Some(event::params_request(
-                        handle,
-                        [range.interval_min, range.interval_max, range.latency, range.timeout],
-                    ));
-                }
-                _ = self.link.reply_params(current.epoch, Err(UNSUPPORTED_REMOTE));
-                None
-            },
-            Event::ParamsUpdated { params, status } => {
-                masks.le(LE_MASK_CONNECTION_UPDATE).then(|| event::connection_update(status, handle, params))
-            },
-            Event::PayloadTimeout => (masks.page2 & MASK2_PAYLOAD_TIMEOUT != 0).then(|| event::payload_timeout(handle)),
-            Event::PhyUpdated { rx, status, tx } => {
-                masks.le(LE_MASK_PHY_UPDATE).then(|| event::phy_update(status, handle, tx, rx))
-            },
-            Event::RemoteFeatures { features, status } => {
-                masks.le(LE_MASK_REMOTE_FEATURES).then(|| event::remote_features(status, handle, features))
-            },
-            Event::RemoteVersion(version) => {
-                (masks.page1 & MASK_REMOTE_VERSION != 0).then(|| event::remote_version(handle, version))
-            },
-        }
-    }
-
     /// High duty cycle directed advertising ended without a connection: the
     /// connection complete event with Advertising Timeout, or with extended
     /// advertising the set's end.
@@ -448,11 +367,28 @@ impl<'shared> Hci<'shared> {
         }
     }
 
+    /// Number Of Completed Packets for the fragments the central
+    /// acknowledged since the host last learned of them.
+    fn completed(&self) -> Option<Packet> {
+        let acked = self.link.acked();
+        let epoch = self.link.info().map(|info| info.epoch);
+        self.state.lock(|state| {
+            let current = state.link.as_mut().filter(|current| current.reported && Some(current.epoch) == epoch)?;
+            let count = acked.wrapping_sub(current.acked);
+            if count == 0 {
+                return None;
+            }
+            let reported: u16 = count.saturating_cast();
+            current.acked = current.acked.wrapping_add(u32::from(reported));
+            Some(event::completed_packets(current.handle, reported))
+        })
+    }
+
     /// A central connected: the link gets the next handle, and the host the
     /// connection complete event, and with extended advertising the set's
     /// end. A link that already ended is not reported.
     fn connected(&self, epoch: Epoch) -> Option<Packet> {
-        let info = self.link.info().filter(|info| info.epoch == epoch);
+        let found = self.link.info().filter(|info| info.epoch == epoch);
         let acked = self.link.acked();
         let (masks, handle) = self.state.lock(|state| {
             let handle = state.next_handle;
@@ -460,11 +396,11 @@ impl<'shared> Hci<'shared> {
             state.adv_enabled = false;
             // A link the host does not learn of, as it masked the connection
             // complete events, is not reported later either.
-            let reported = info.is_some() && state.masks.connection().is_some();
+            let reported = found.is_some() && state.masks.connection().is_some();
             state.link = Some(Current { acked, epoch, handle, keys: 0, reported });
             (state.masks, handle)
         });
-        let info = info?;
+        let info = found?;
         let enhanced = masks.connection()?;
         #[cfg(feature = "extended-advertising")]
         self.state.lock(|state| {
@@ -474,6 +410,89 @@ impl<'shared> Hci<'shared> {
                 .map(|set| event::set_terminated(SUCCESS, set, handle));
         });
         Some(event::connection_complete(handle, &info, enhanced))
+    }
+
+    /// Encryption Change, v2 where unmasked, or Encryption Key Refresh
+    /// Complete for a key refresh, of the link with `handle`.
+    fn encryption(masks: Masks, handle: u16, (on, refresh, status): (bool, bool, u8)) -> Option<Packet> {
+        if refresh && status == SUCCESS {
+            return (masks.page1 & MASK_KEY_REFRESH != 0).then(|| event::key_refresh(status, handle));
+        }
+        // As Zephyr: a link that did not come out encrypted without an
+        // error of its own reports Unspecified Error.
+        let reported = if status != SUCCESS || on { status } else { UNSPECIFIED };
+        if masks.page2 & MASK2_ENCRYPTION_CHANGE_V2 != 0 {
+            Some(event::encryption_change(reported, handle, on, true))
+        } else {
+            (masks.page1 & MASK_ENCRYPTION_CHANGE != 0).then(|| event::encryption_change(reported, handle, on, false))
+        }
+    }
+
+    /// The epoch of the link with `handle`, if the host knows of it.
+    fn epoch(&self, handle: u16) -> Result<Epoch, u8> {
+        self.state.lock(|state| {
+            state
+                .link
+                .filter(|current| current.reported && current.handle == handle)
+                .map(|current| current.epoch)
+                .ok_or(UNKNOWN_CONNECTION)
+        })
+    }
+
+    /// The event for the link layer's `received` event, if the host is to
+    /// learn of it; answers what the host masked.
+    fn event(&self, received: Event) -> Option<Packet> {
+        let (masks, link) = self.state.lock(|state| (state.masks, state.link));
+        if let Event::Connected(epoch) = received {
+            return self.connected(epoch);
+        }
+        if received == Event::AdvertisingTimeout {
+            return self.advertising_timeout(masks);
+        }
+        let current = link.filter(|known| known.reported)?;
+        let handle = current.handle;
+        match received {
+            Event::AdvertisingTimeout | Event::Connected(_) => None,
+            Event::DataLength(lengths) => masks.le(LE_MASK_DATA_LENGTH).then(|| event::data_length(handle, lengths)),
+            Event::Disconnected(reason) => {
+                self.state.lock(|state| state.link = None);
+                (masks.page1 & MASK_DISCONNECTION != 0).then(|| event::disconnection(handle, reason))
+            },
+            Event::Encryption { on, refresh, status } => Self::encryption(masks, handle, (on, refresh, status)),
+            Event::LtkRequest { ediv, rand } => {
+                if masks.le(LE_MASK_LTK_REQUEST) {
+                    return Some(event::ltk_request(handle, rand, ediv));
+                }
+                // A host that does not want key requests has no keys.
+                _ = self.link.ltk_reply(current.epoch, None);
+                None
+            },
+            Event::ParamsRequested(range) => {
+                if masks.le(LE_MASK_PARAMS_REQUEST) {
+                    return Some(event::params_request(handle, [
+                        range.interval_min,
+                        range.interval_max,
+                        range.latency,
+                        range.timeout,
+                    ]));
+                }
+                _ = self.link.reply_params(current.epoch, Err(UNSUPPORTED_REMOTE));
+                None
+            },
+            Event::ParamsUpdated { params, status } => {
+                masks.le(LE_MASK_CONNECTION_UPDATE).then(|| event::connection_update(status, handle, params))
+            },
+            Event::PayloadTimeout => (masks.page2 & MASK2_PAYLOAD_TIMEOUT != 0).then(|| event::payload_timeout(handle)),
+            Event::PhyUpdated { rx, status, tx } => {
+                masks.le(LE_MASK_PHY_UPDATE).then(|| event::phy_update(status, handle, tx, rx))
+            },
+            Event::RemoteFeatures { features, status } => {
+                masks.le(LE_MASK_REMOTE_FEATURES).then(|| event::remote_features(status, handle, features))
+            },
+            Event::RemoteVersion(version) => {
+                (masks.page1 & MASK_REMOTE_VERSION != 0).then(|| event::remote_version(handle, version))
+            },
+        }
     }
 
     /// Creates the transport on the link layer's shared state.
@@ -497,7 +516,7 @@ impl<'shared> Hci<'shared> {
             // A fragment already taken goes first once its key generation
             // was announced: it is older than any event not yet reported.
             let ready = self.state.lock(|state| {
-                let keys = state.link.map_or(0, |link| link.keys);
+                let keys = state.link.map_or(0, |current| current.keys);
                 let ready = state.stash_acl.filter(|acl| acl.key() <= keys)?;
                 state.stash_acl = None;
                 Some(ready)
@@ -508,33 +527,31 @@ impl<'shared> Hci<'shared> {
                 }
                 continue;
             }
-            let event = self.state.lock(|state| state.stash_event.take()).or_else(|| self.link.try_event());
-            if let Some(event) = event {
-                let advances = matches!(event, Event::Encryption { on: true, refresh: _, status: SUCCESS });
+            let taken = self.state.lock(|state| state.stash_event.take()).or_else(|| self.link.try_event());
+            if let Some(next) = taken {
+                let advances = matches!(next, Event::Encryption { on: true, refresh: _, status: SUCCESS });
                 if advances && self.state.lock(|state| state.stash_acl.is_none()) {
                     // Data received before the encryption event, under the
                     // previous key or none, goes first.
                     if let Some(acl) = self.link.try_acl() {
                         self.state.lock(|state| {
                             state.stash_acl = Some(acl);
-                            state.stash_event = Some(event);
+                            state.stash_event = Some(next);
                         });
                         continue;
                     }
                 }
                 self.state.lock(|state| {
-                    if let Some(link) = state.link.as_mut() {
-                        if advances {
-                            link.keys = link.keys.saturating_add(1);
-                        }
+                    if let Some(current) = state.link.as_mut().filter(|_| advances) {
+                        current.keys = current.keys.saturating_add(1);
                     }
-                    if matches!(event, Event::Disconnected(_)) {
+                    if matches!(next, Event::Disconnected(_)) {
                         // Data of a key whose event never came: the link
                         // ended before the link layer could report it.
                         state.stash_acl = None;
                     }
                 });
-                if let Some(packet) = self.event(event) {
+                if let Some(packet) = self.event(next) {
                     return Some(Output::Event(packet));
                 }
                 continue;
@@ -563,28 +580,10 @@ impl<'shared> Hci<'shared> {
         self.next_ordered()
     }
 
-    /// Number Of Completed Packets for the fragments the central
-    /// acknowledged since the host last learned of them.
-    fn completed(&self) -> Option<Packet> {
-        let acked = self.link.acked();
-        self.state.lock(|state| {
-            let link = state.link.as_mut().filter(|link| link.reported)?;
-            if self.link.info().is_none_or(|info| info.epoch != link.epoch) {
-                return None;
-            }
-            let count = acked.wrapping_sub(link.acked);
-            if count == 0 {
-                return None;
-            }
-            let reported: u16 = count.saturating_cast();
-            link.acked = link.acked.wrapping_add(u32::from(reported));
-            Some(event::completed_packets(link.handle, reported))
-        })
-    }
-
     /// The ACL packet of a received fragment, if the host knows of its link.
     fn received(&self, acl: AclIn) -> Option<Output> {
-        let handle = self.state.lock(|state| state.link.filter(|link| link.reported).map(|link| link.handle))?;
+        let handle =
+            self.state.lock(|state| state.link.filter(|current| current.reported).map(|current| current.handle))?;
         Some(Output::Acl(acl, handle))
     }
 
@@ -611,28 +610,31 @@ impl<'shared> Hci<'shared> {
         let len = usize::from(u16::from_le_bytes([low, high]));
         let Some(payload) = data.get(..len) else { return };
         let Ok(epoch) = self.epoch(raw & HANDLE_MASK) else { return };
-        let start = (raw >> 12) & 0b11 != PB_CONTINUING;
-        if self.link.try_send(epoch, start, payload) == Err(crate::link::Error::Full) {
+        let start = (raw >> 12_u16) & 0b11 != PB_CONTINUING;
+        if self.link.try_send(epoch, start, payload) == Err(LinkError::Full) {
             self.state.lock(|state| state.extra = Some(event::buffer_overflow()));
         }
     }
 }
 
-impl embedded_io::ErrorType for Hci<'_> {
-    type Error = Error;
+impl ErrorType for Hci<'_> {
+    type Error = ReadError;
 }
 
 impl Transport for Hci<'_> {
     #[inline]
-    async fn read<'buffer, P: PacketToHost<'buffer>>(&self, rx: &'buffer mut [u8]) -> Result<P, Self::Error> {
+    async fn read<'buffer, P>(&self, rx: &'buffer mut [u8]) -> Result<P, Self::Error>
+    where
+        P: PacketToHost<'buffer>,
+    {
         let output = loop {
-            if let Some(output) = self.next_output() {
-                break output;
+            if let Some(next) = self.next_output() {
+                break next;
             }
             let acl = self.state.lock(|state| state.stash_acl.is_none());
             self.link.output_changed(acl).await;
         };
-        let mut bytes = [0; PACKET_MAX];
+        let mut bytes = [0_u8; PACKET_MAX];
         let (kind, len) = match output {
             Output::Event(packet) => {
                 let octets = packet.bytes();
@@ -642,14 +644,14 @@ impl Transport for Hci<'_> {
             Output::Acl(acl, handle) => {
                 let payload = acl.payload();
                 let flags = if acl.start() { PB_FIRST_FLUSHABLE } else { PB_CONTINUING };
-                let [first, second] = (handle | flags << 12).to_le_bytes();
+                let [first, second] = (handle | (flags << 12_u16)).to_le_bytes();
                 let [low, high] = payload.len().saturating_cast::<u16>().to_le_bytes();
                 let end = ACL_HEADER_LEN.saturating_add(payload.len());
-                if let Some(target) = bytes.get_mut(..end) {
-                    if let Some((head, body)) = target.split_first_chunk_mut::<ACL_HEADER_LEN>() {
-                        *head = [first, second, low, high];
-                        body.copy_from_slice(payload);
-                    }
+                if let Some((head, body)) =
+                    bytes.get_mut(..end).and_then(|target| target.split_first_chunk_mut::<ACL_HEADER_LEN>())
+                {
+                    *head = [first, second, low, high];
+                    body.copy_from_slice(payload);
                 }
                 (PacketKind::AclData, end)
             },
@@ -659,37 +661,46 @@ impl Transport for Hci<'_> {
     }
 
     #[inline]
-    async fn write<P: PacketToController>(&self, tx: &P) -> Result<(), Self::Error> {
-        let mut bytes = [0; PACKET_MAX];
+    fn write<P>(&self, tx: &P) -> impl Future<Output = Result<(), Self::Error>>
+    where
+        P: PacketToController,
+    {
+        // The packet is copied before the future starts, so the future does
+        // not hold the host's packet.
+        let mut bytes = [0_u8; PACKET_MAX];
         let size = tx.size().min(PACKET_MAX);
-        let Some(mut writer) = bytes.get_mut(..size) else { return Ok(()) };
-        // A packet longer than any the controller takes is cut: its length
-        // field then names more than it holds, and it is dropped.
-        _ = tx.write_hci(&mut writer);
-        let packet = bytes.get(..size).unwrap_or_default();
-        match P::KIND {
-            PacketKind::Cmd => {
-                let Some((&[low, high, _], params)) = packet.split_first_chunk::<3>() else { return Ok(()) };
-                let opcode = u16::from_le_bytes([low, high]);
-                if let Some(response) = self.command(opcode, params).await {
-                    self.responses.send(response).await;
-                }
-            },
-            PacketKind::AclData => self.write_acl(packet),
-            PacketKind::SyncData | PacketKind::Event | PacketKind::IsoData => {},
+        if let Some(mut writer) = bytes.get_mut(..size) {
+            // A packet longer than any the controller takes is cut: its
+            // length field then names more than it holds, and it is dropped.
+            _ = tx.write_hci(&mut writer);
         }
-        Ok(())
+        let kind = P::KIND;
+        async move {
+            let packet = bytes.get(..size).unwrap_or_default();
+            match kind {
+                PacketKind::Cmd => {
+                    let Some((&[low, high, _], params)) = packet.split_first_chunk::<3>() else { return Ok(()) };
+                    let opcode = u16::from_le_bytes([low, high]);
+                    if let Some(response) = self.command(opcode, params).await {
+                        self.responses.send(response).await;
+                    }
+                },
+                PacketKind::AclData => self.write_acl(packet),
+                PacketKind::SyncData | PacketKind::Event | PacketKind::IsoData => {},
+            }
+            Ok(())
+        }
     }
 }
 
 /// The HCI status for a refusal of the link API.
-const fn status(error: crate::link::Error) -> u8 {
+const fn status(error: LinkError) -> u8 {
     match error {
-        crate::link::Error::Disallowed => DISALLOWED,
-        crate::link::Error::Full => MEMORY_FULL,
-        crate::link::Error::Gone => UNKNOWN_CONNECTION,
-        crate::link::Error::Invalid => INVALID_PARAMETERS,
-        crate::link::Error::Unsupported => UNSUPPORTED,
-        crate::link::Error::UnsupportedRemote => UNSUPPORTED_REMOTE,
+        LinkError::Disallowed => DISALLOWED,
+        LinkError::Full => MEMORY_FULL,
+        LinkError::Gone => UNKNOWN_CONNECTION,
+        LinkError::Invalid => INVALID_PARAMETERS,
+        LinkError::Unsupported => UNSUPPORTED,
+        LinkError::UnsupportedRemote => UNSUPPORTED_REMOTE,
     }
 }

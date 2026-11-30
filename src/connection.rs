@@ -823,12 +823,6 @@ pub struct Connection {
     encryption:             Encryption,
     /// Security notification retained until the host event queue has room.
     encryption_change:      Option<(u8, bool)>,
-    /// Encryption starts the link completed, a first start and each key
-    /// refresh: the key generation that received data is stamped with
-    /// ([`crate::link::AclIn::key`]), so that a host can tell data received
-    /// under an earlier key, or none, from data under the key an
-    /// encryption event announces.
-    key_generation:         u32 = 0,
     /// Deadline for accepting the first packet of a new connection.
     establishment_deadline: Option<At>,
     /// Air time of another exchange after an answer, at the current
@@ -851,6 +845,12 @@ pub struct Connection {
     host_queries:           u8 = 0,
     /// Connection interval.
     interval:               Micros,
+    /// Encryption starts the link completed, a first start and each key
+    /// refresh: the key generation that received data is stamped with
+    /// ([`crate::link::AclIn::key`]), so that a host can tell data received
+    /// under an earlier key, or none, from data under the key an
+    /// encryption event announces.
+    key_generation:         u32 = 0,
     /// Time the last valid packet was received.
     last_valid:             At,
     /// Whether our last answer was in place only after the radio started
