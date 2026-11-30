@@ -265,6 +265,10 @@ macro_rules! link_procedures {
 const OURS: [u8; 6] = [0x11, 0x22, 0x33, 0x44, 0x55, 0xC6];
 /// A central without a bond: a static random address.
 const STRANGER: [u8; 6] = [0x21, 0x32, 0x43, 0x54, 0x65, 0xD7];
+/// The address the application gives its advertising set
+/// (`AdvertisementSet::address`): a static random address other than ours.
+#[cfg(feature = "extended-advertising")]
+const SET_ADDRESS: [u8; 6] = [0x31, 0x42, 0x53, 0x64, 0x75, 0xE8];
 /// The bonded central's identity: a public address.
 const CENTRAL: [u8; 6] = [0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
 /// The bonded central's resolvable private address on the air.
@@ -714,10 +718,12 @@ fn check_advertising(shared: &Shared) {
 }
 
 /// Starts a link from `peer` on the air, resolved to `identity`, to our
-/// address, and reports it to the host.
+/// address on the air of the advertising that runs, and reports it to the
+/// host; false without advertising or room for the event.
 fn connect(shared: &Shared, peer: Peer, identity: Option<Peer>) -> bool {
+    let Some(settings) = shared.advertising() else { return false };
     shared.set_connected(true);
-    let epoch = shared.set_info((peer, identity, Peer::new(OURS, true)), ConnectionParams::new(24, 0, 400), (0, false));
+    let epoch = shared.set_info((peer, identity, settings.own, false), ConnectionParams::new(24, 0, 400), (0, false));
     shared.try_push_event(Event::Connected(epoch))
 }
 
@@ -950,6 +956,53 @@ fn trouble_s_advertising_with_a_timeout_or_a_number_of_events_ends_accept() {
             let accepted = select(advertiser.accept(), patience).await;
             assert!(matches!(accepted, Either::First(Err(Error::Timeout))), "accept() did not end with the set");
         }
+    };
+    let outcome = block_on(select(runner.run(), script));
+    assert!(matches!(outcome, Either::Second(())), "the host stopped: {outcome:?}");
+    check_responses(&log);
+}
+
+/// `TrouBLE`'s advertising set with an address of its own
+/// (`AdvertisementSet::address`): the commands are those of any set, the set
+/// goes out from that address, not from the stack's, with `TrouBLE`'s
+/// `per-connection-address` the link's local address is the set's, and the
+/// next set without an address goes out from the stack's again.
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn trouble_s_advertising_set_goes_out_from_its_own_address() {
+    let shared = Shared::new();
+    let hci = Hci::<POOL>::sized(&shared);
+    let log = Mutex::new(RefCell::new(Vec::new()));
+    let controller: Controller<'_> = ExternalController::new(Recorder { hci: &hci, log: &log });
+    let mut resources: HostResources<DefaultPacketPool, 1, 2> = HostResources::new();
+    let stack = trouble_host::new(controller, &mut resources).set_random_address(Address::random(OURS)).build();
+    let (mut runner, mut peripheral) = (stack.runner(), stack.peripheral());
+    let script = async {
+        assert_some!(wait_for!(shared.take_reset().then_some(())).await, "TrouBLE sent no Reset");
+        shared.complete_reset();
+        let mut handles = [AdvSet {
+            adv_handle:         AdvHandle::new(0),
+            duration:           HciDuration::from_u16(0),
+            max_ext_adv_events: 0,
+        }];
+        let set = AdvertisementSet {
+            params:  AdvertisementParameters::default(),
+            data:    Advertisement::ExtConnectableNonscannableUndirected { adv_data: &ADV_DATA },
+            address: Some(BdAddr::new(SET_ADDRESS)),
+        };
+        let advertiser = assert_ok!(peripheral.advertise_ext(&[set], &mut handles).await, "no advertising");
+        assert_eq!(commands_from(&log, 0), [&INIT[..], &ADVERTISE].concat());
+        let settings = assert_some!(shared.advertising());
+        let own = Peer::new(SET_ADDRESS, true);
+        assert_eq!((settings.address, settings.own), (own, own), "not the set's address");
+        assert!(connect(&shared, Peer::new(STRANGER, true), None));
+        let link = assert_ok!(advertiser.accept().await, "the link was not accepted");
+        assert_eq!(link.local_address(), Some(BdAddr::new(SET_ADDRESS)), "not the set's address");
+        assert!(disconnect(&shared, REMOTE_USER_TERMINATED));
+        drop(link);
+        let again = assert_ok!(advertise!(peripheral), "advertising did not start again");
+        check_advertising(&shared);
+        drop(again);
     };
     let outcome = block_on(select(runner.run(), script));
     assert!(matches!(outcome, Either::Second(())), "the host stopped: {outcome:?}");

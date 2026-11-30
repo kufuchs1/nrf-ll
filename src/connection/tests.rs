@@ -2670,7 +2670,7 @@ fn host_with_link(shared: &Shared, requests: bool) -> Hci<'_> {
     assert_eq!(host_event(&hci), Some((0x0E, 1)));
     shared.set_connected(true);
     let epoch = shared.set_info(
-        (Peer::new([1; 6], false), None, Peer::new([2; 6], false)),
+        (Peer::new([1; 6], false), None, Peer::new([2; 6], false), false),
         ConnectionParams::new(12, 0, 600),
         (5, false),
     );

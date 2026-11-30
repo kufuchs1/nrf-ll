@@ -403,6 +403,11 @@ impl<const PDU: usize> Hci<'_, PDU> {
     fn advertising(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
         match opcode {
             LE_SET_EXT_ADV_PARAMS => self.set_params(opcode, params),
+            // The set's own random address, of its PDUs with own address
+            // type 0x01 and of those with 0x03 without a local key: not the
+            // device's (LE Set Random Address). The set is connectable, so it
+            // keeps its address while it advertises (Core, Vol 4, Part E,
+            // 7.8.52).
             LE_SET_SET_ADDRESS => {
                 self.known_set(params.u8()?)?;
                 let address = params.array::<6>()?;
@@ -467,18 +472,22 @@ impl<const PDU: usize> Hci<'_, PDU> {
         }
     }
 
-    /// Forgets the advertising set, unless it advertises.
+    /// Forgets the advertising set, unless it advertises, with its random
+    /// address: a set created anew has none until the host gives it one,
+    /// and its enable is refused with Invalid HCI Command Parameters until
+    /// then (Core, Vol 4, Part E, 7.8.56).
     #[cfg(feature = "extended-advertising")]
     fn clear_set(&self, opcode: u16) -> Result<Packet, u8> {
+        if self.state.lock(|state| state.adv_enabled) {
+            return Err(DISALLOWED);
+        }
+        self.link.set_identity([0; 6]).map_err(status)?;
         self.state.lock(|state| {
-            if state.adv_enabled {
-                return Err(DISALLOWED);
-            }
             state.set = None;
             state.adv_params = None;
             state.adv_data = Data::EMPTY;
-            Ok(done(opcode, SUCCESS))
-        })
+        });
+        Ok(done(opcode, SUCCESS))
     }
 
     /// Runs the command `opcode` with `params` and returns its Command
@@ -525,9 +534,24 @@ impl<const PDU: usize> Hci<'_, PDU> {
             },
             LE_READ_LOCAL_FEATURES => Ok(with_status(opcode, &HOST_FEATURES)),
             LE_READ_STATES => Ok(with_status(opcode, &STATES.to_le_bytes())),
+            // The device's random address is the address of legacy
+            // advertising, which it cannot change while it runs (Core, Vol 4,
+            // Part E, 7.8.4).
+            #[cfg(not(feature = "extended-advertising"))]
             LE_SET_RANDOM_ADDRESS => {
                 let address = params.array::<6>()?;
                 Ok(done(opcode, status_of(self.link.set_identity(address))))
+            },
+            // With the extended advertising commands it is only the address
+            // of scanning and initiating, which this controller has neither
+            // of: the advertising set goes out from its own random address,
+            // and keeps it, also while it advertises (Core, Vol 4, Part E,
+            // 7.8.4 and 7.8.52), as in Zephyr's `ll_addr_set` (`ll_addr.c`)
+            // and `adva_update` (`ull_adv.c`).
+            #[cfg(feature = "extended-advertising")]
+            LE_SET_RANDOM_ADDRESS => {
+                _ = params.array::<6>()?;
+                Ok(done(opcode, SUCCESS))
             },
             LE_READ_ACCEPT_LIST_SIZE => Ok(with_status(opcode, &[ACCEPT_LIST_SIZE.saturating_cast()])),
             LE_CLEAR_ACCEPT_LIST => Ok(done(opcode, status_of(self.link.accept_list_clear()))),

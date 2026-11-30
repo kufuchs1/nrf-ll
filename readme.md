@@ -29,8 +29,9 @@ Be clear about what has run where:
   ([`src/hci/trouble_tests.rs`](src/hci/trouble_tests.rs)): its initialisation, advertising, two links with ATT
   requests and responses in fragments, a malformed fragment sequence that leaves the link up, a key request refused
   without a bond and answered with one, the encryption and a key refresh, connection parameters, RSSI, PHY and data
-  length, both ways of disconnecting, and extended advertising with a timeout and with a number of events that ends
-  TrouBLE's `accept()`, with the link layer's side played by the test. A complete TrouBLE peripheral with LE Secure
+  length, both ways of disconnecting, extended advertising with a timeout and with a number of events that ends
+  TrouBLE's `accept()`, and an advertising set with an address of its own, with the link layer's side played by the
+  test. A complete TrouBLE peripheral with LE Secure
   Connections builds and links against it ([`examples/trouble-peripheral`](examples/trouble-peripheral)). It has not
   run on a board yet.
 - **Builds and host tests, never on a chip:** the nRF52833, and LE Coded on it (the feature `coded-phy`).
@@ -143,6 +144,17 @@ Behaviour worth knowing:
 
 - **No public address.** Read `BD_ADDR` returns zero; the host sets a static random address with LE Set Random
   Address (TrouBLE's `set_random_address`). Own address type 0x02 is treated as 0x03.
+- **The advertising set's own address.** With `extended-advertising` the set goes out from its own random address,
+  that of LE Set Advertising Set Random Address (TrouBLE's `AdvertisementSet::address`, or its `set_random_address`
+  without one), with own address type 0x01 and with 0x03 where the resolving list has no local key (Core, Vol 4, Part
+  E, 7.8.52). LE Set Random Address then sets only the device's random address, which scanning and initiating would
+  use: it changes no advertising and succeeds also while the set advertises (7.8.4), as in Zephyr's controller. The
+  set, being connectable, keeps its address while it advertises (Command Disallowed, 0x0C); a removed or cleared set
+  takes its address with it, and a set created again is refused with Invalid HCI Command Parameters (0x12) until it
+  has one (7.8.56). Legacy advertising goes out from the device's random address, which LE Set Random Address cannot
+  change while it runs. LE Enhanced Connection Complete names our resolvable private address only where the link
+  layer generated it, never the random address the host set, even where that is a resolvable private address of the
+  host's own (7.7.65.10), as Zephyr's controller does.
 - **Flow control:** LE Read Buffer Size reports the link layer's queue towards the air (27 octets and 4 packets, or
   251 and 2 with `data-length`). A packet counts as completed once the central acknowledged it, so a host within its
   credits always finds room; a packet beyond them is dropped with Data Buffer Overflow, where the host unmasked it
@@ -441,6 +453,9 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
   list's devices, or of the directed advertising's target, instead of every key in the list.
 - Extended advertising can end after a duration or a number of events (`Link::advertise_limited`), as LE Set Extended
   Advertising Enable asks for, instead of running until a connection or the host's stop.
+- `Info::local_generated` tells whether our address on the air is a resolvable private address the link layer made,
+  rather than the random address the host set (`Link::set_identity`, now the address advertising goes out from: the
+  device's for legacy advertising, the set's own for extended advertising).
 - A wait in thread mode, such as a synchronous RNG fill of the host or an ECB block, ends with `SEV`, so the thread
   executor still runs a task whose wake its `WFE` took, and a synchronous RNG fill arms the data-ready interrupt before
   every sleep instead of once, so a byte the link layer's asynchronous fill takes no longer stalls it.

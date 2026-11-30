@@ -63,6 +63,7 @@ trouble-host = { git = "https://github.com/embassy-rs/trouble", branch = "main",
     "extended-advertising",
     "gatt",
     "peripheral",
+    "per-connection-address",
     "security",
 ] }
 

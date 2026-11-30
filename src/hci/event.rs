@@ -1,10 +1,7 @@
 //! HCI events in their wire form: the event code, the parameter length and
 //! the parameters, little endian (Core, Vol 4, Part E, 5.4.4 and 7.7).
 
-use crate::{
-    link::{ConnectionParams, Info},
-    pdu::Peer,
-};
+use crate::link::{ConnectionParams, Info};
 
 /// Longest event this side sends: the Command Complete event of Read Local
 /// Supported Commands, with 70 octets.
@@ -131,8 +128,12 @@ pub const fn completed_packets(handle: u16, count: u16) -> Packet {
 /// central's address, as types 0x02 and 0x03 in the enhanced event and as
 /// the identity's own type in the legacy one, which has no room for the
 /// address on the air. The enhanced event carries our resolvable private
-/// address, if the central connected to one, and the central's, if it was
-/// resolved; zero otherwise (Core, Vol 4, Part E, 7.7.65.10).
+/// address, if the central connected to one the link layer generated, and
+/// the central's, if it was resolved; zero otherwise (Core, Vol 4, Part E,
+/// 7.7.65.10). The random address the host set is never our resolvable
+/// private address there, even where it is one, as in Zephyr's
+/// `ull_periph_setup` (`ull_peripheral.c`), which reports the address only
+/// where `ull_filter_lll_lrpa_used`.
 pub const fn connection_complete(handle: u16, info: &Info, enhanced: bool) -> Packet {
     let (peer_type, peer) = match info.identity {
         Some(identity) if enhanced => (RESOLVED_PUBLIC.saturating_add(u8::from(identity.random)), identity),
@@ -146,7 +147,7 @@ pub const fn connection_complete(handle: u16, info: &Info, enhanced: bool) -> Pa
         .u8(peer_type)
         .octets(&peer.address);
     let with_addresses = if enhanced {
-        let local = if is_private(info.local) { info.local.address } else { [0; 6] };
+        let local = if info.local_generated { info.local.address } else { [0; 6] };
         let peer_rpa = if info.identity.is_some() { info.peer.address } else { [0; 6] };
         head.octets(&local).octets(&peer_rpa)
     } else {
@@ -196,13 +197,6 @@ pub const fn disconnection(handle: u16, reason: u8) -> Packet {
 /// Encryption Change (v1).
 pub const fn encryption_change(status: u8, handle: u16, on: bool) -> Packet {
     Packet::new(ENCRYPTION_CHANGE).u8(status).u16(handle).u8(if on { 1 } else { 0 })
-}
-
-/// Whether `address` is a resolvable private address: random, with the two
-/// most significant bits 0b01.
-const fn is_private(address: Peer) -> bool {
-    let [.., top] = address.address;
-    address.random && top & 0xC0 == 0x40
 }
 
 /// Encryption Key Refresh Complete.

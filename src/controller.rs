@@ -321,7 +321,8 @@ pub async fn run<const SLOT_GUARD: bool>(radio: &mut Radio<'_>, clock: &mut Cloc
         start_after_aux(setup, shared);
         let params = ConnectionParams::new(request.interval, request.latency, request.timeout);
         let answered = (request.sca, settings.kind.is_directed());
-        let epoch = shared.set_info((central, settings.resolve(central), settings.own), params, answered);
+        let addresses = (central, settings.resolve(central), settings.own, settings.own_generated());
+        let epoch = shared.set_info(addresses, params, answered);
         // The link needs no key of the resolving list.
         drop(settings);
         connection.notify(Event::Connected(epoch), shared);

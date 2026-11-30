@@ -214,6 +214,14 @@ impl Settings {
         }
     }
 
+    /// Whether our address on air ([`Self::own`]) is a resolvable private
+    /// address made with a local key of the resolving list, not
+    /// [`Self::address`], the random address the host set, which may be a
+    /// resolvable private address of the host's own.
+    #[must_use = "the address is only compared"]
+    #[inline]
+    pub const fn own_generated(&self) -> bool { self.private && self.own != self.address }
+
     /// Gives the advertising set a new advertising data ID and secondary
     /// channel identifier from the random octets `random`, never the last
     /// ID, and clears [`Self::stale`].

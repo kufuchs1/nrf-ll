@@ -336,3 +336,23 @@ fn directed_advertising_to_each_peer_takes_that_peer_s_addresses_and_key_alone()
         assert_eq!(tries.get(), 1);
     }
 }
+
+#[test]
+fn only_an_address_made_with_a_local_key_counts_as_generated() {
+    let mut settings = Settings::new();
+    // The host's static random address, with or without privacy.
+    settings.address = Peer::new([1, 2, 3, 4, 5, 0xC6], true);
+    settings.own = settings.address;
+    assert!(!settings.own_generated());
+    settings.private = true;
+    assert!(!settings.own_generated(), "the fallback of own address type 0x03");
+    // A resolvable private address made with the local key.
+    settings.own = Peer::new(SAMPLE_RPA, true);
+    assert!(settings.own_generated());
+    // The host's own resolvable private address, with own address type
+    // 0x01 or as the fallback of 0x03.
+    settings.address = Peer::new(SAMPLE_RPA, true);
+    assert!(!settings.own_generated());
+    settings.private = false;
+    assert!(!settings.own_generated());
+}

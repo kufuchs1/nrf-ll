@@ -319,6 +319,13 @@ pub struct Info {
     /// Our own address on the air, which the central connected to: the
     /// resolvable private address, or the identity address without privacy.
     pub local:            Peer,
+    /// Whether [`Self::local`] is a resolvable private address the link
+    /// layer made with a local key of the resolving list, as own address
+    /// types 0x02 and 0x03 ask for, rather than the random address the host
+    /// set, whatever its kind: only such an address is the local resolvable
+    /// private address of LE Enhanced Connection Complete (Core, Vol 4,
+    /// Part E, 7.7.65.10).
+    pub local_generated:  bool,
     /// The connection parameters the link started with.
     pub params:           ConnectionParams,
     /// The central's address on the air, with its type (`InitA` and
@@ -1630,18 +1637,19 @@ impl Shared {
     pub(crate) fn set_counters(&self, counters: Counters) { self.state.lock(|state| state.counters = counters); }
 
     /// Records what the host learns about the link that just started, from
-    /// the central's address on the air, our own, the parameters, the
-    /// central's clock accuracy and whether the request answered directed
-    /// advertising. Returns the link's epoch.
+    /// the central's address on the air, its identity, our own address and
+    /// whether the link layer generated it ([`Info::local_generated`]), the
+    /// parameters, the central's clock accuracy and whether the request
+    /// answered directed advertising. Returns the link's epoch.
     pub(crate) fn set_info(
         &self,
-        (peer, identity, local): (Peer, Option<Peer>, Peer),
+        (peer, identity, local, local_generated): (Peer, Option<Peer>, Peer, bool),
         params: ConnectionParams,
         (central_accuracy, directed): (u8, bool),
     ) -> Epoch {
         self.state.lock(|state| {
             let epoch = Epoch(state.epoch);
-            let info = Info { central_accuracy, directed, epoch, identity, local, params, peer };
+            let info = Info { central_accuracy, directed, epoch, identity, local, local_generated, params, peer };
             state.info = Some(info);
             state.started = Some(info);
             state.counters = Counters::NONE;
@@ -2490,8 +2498,13 @@ impl<'shared> Link<'shared> {
     #[inline]
     pub fn set_host_decides_params(&self, decides: bool) { self.shared.host_decides.store(decides, Ordering::Relaxed); }
 
-    /// Sets the static random identity address, least significant octet
-    /// first.
+    /// Sets the random address advertising goes out from, least significant
+    /// octet first: the device's random address for legacy advertising, the
+    /// advertising set's own one for extended advertising (Core, Vol 4,
+    /// Part E, 7.8.4 and 7.8.52). With [`AdvParams::private`] it is the
+    /// address without a local key in the resolving list. The zero address,
+    /// which a reset leaves, is none: [`Self::advertise`] is refused until
+    /// another is set.
     ///
     /// # Errors
     ///

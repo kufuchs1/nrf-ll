@@ -34,6 +34,7 @@ use bt_hci::{
             LeRemoveDeviceFromResolvingList,
             LeSetAdvEnable,
             LeSetEventMask,
+            LeSetRandomAddr,
             LeSetScanEnable,
         },
     },
@@ -51,15 +52,15 @@ use bt_hci::{
         Status,
     },
 };
-#[cfg(not(feature = "extended-advertising"))]
-use bt_hci::{
-    cmd::le::{LeSetAdvData, LeSetAdvParams, LeSetRandomAddr},
-    param::{AdvChannelMap, AdvFilterPolicy, AdvKind},
-};
 #[cfg(feature = "extended-advertising")]
 use bt_hci::{
-    cmd::le::{LeSetAdvSetRandomAddr, LeSetExtAdvData, LeSetExtAdvEnable},
+    cmd::le::{LeClearAdvSets, LeRemoveAdvSet, LeSetAdvSetRandomAddr, LeSetExtAdvData, LeSetExtAdvEnable},
     param::{AdvHandle, AdvSet, Operation},
+};
+#[cfg(not(feature = "extended-advertising"))]
+use bt_hci::{
+    cmd::le::{LeSetAdvData, LeSetAdvParams},
+    param::{AdvChannelMap, AdvFilterPolicy, AdvKind},
 };
 use core::{
     cell::Cell,
@@ -77,6 +78,14 @@ const CENTRAL_RPA: [u8; 6] = [1, 2, 3, 4, 5, 0x40];
 const CENTRAL: Peer = Peer::new([0x11, 0x22, 0x33, 0x44, 0x55, 0x66], false);
 /// Our resolvable private address.
 const LOCAL_RPA: [u8; 6] = [9, 8, 7, 6, 5, 0x50];
+/// The parameters of LE Set Extended Advertising Parameters (v1) of the set
+/// 0: connectable undirected from the set's random address (own address
+/// type 0x01), 30 to 40 ms on all channels and LE 1M.
+#[cfg(feature = "extended-advertising")]
+const SET_PARAMS: [u8; 25] = [0, 1, 0, 0x30, 0, 0, 0x40, 0, 0, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0];
+/// The advertising set's random address.
+#[cfg(feature = "extended-advertising")]
+const SET_ADDRESS: [u8; 6] = [1, 2, 3, 4, 5, 0xC6];
 
 /// What a packet the host reads is.
 #[derive(Debug, Eq, PartialEq)]
@@ -295,10 +304,14 @@ fn whole(pdu: &[u8]) -> Read {
 /// Starts a link on the link layer's side, from the central's resolvable
 /// private address resolved to its identity, to ours, and returns its
 /// epoch.
-fn connect(shared: &Shared) -> Epoch {
+fn connect(shared: &Shared) -> Epoch { connect_to(shared, Peer::new(LOCAL_RPA, true), true) }
+
+/// [`connect`] to our address `local`, which the link layer generated if
+/// `generated`.
+fn connect_to(shared: &Shared, local: Peer, generated: bool) -> Epoch {
     shared.set_connected(true);
     let epoch = shared.set_info(
-        (Peer::new(CENTRAL_RPA, true), Some(CENTRAL), Peer::new(LOCAL_RPA, true)),
+        (Peer::new(CENTRAL_RPA, true), Some(CENTRAL), local, generated),
         ConnectionParams::new(24, 4, 400),
         (5, false),
     );
@@ -407,6 +420,23 @@ fn a_link_is_reported_with_its_addresses_and_ends_after_its_data() {
     // The handle is gone with the link.
     let key = LeLongTermKeyRequestReply::new(ConnHandle::new(0), [1; 16]);
     assert_eq!(status_of(&hci, &key), Some(UNKNOWN_CONNECTION));
+}
+
+/// Our address on the air is the local resolvable private address of LE
+/// Enhanced Connection Complete only where the link layer generated it: the
+/// random address the host set is reported as zero, also where it is a
+/// resolvable private address of the host's own (Core, Vol 4, Part E,
+/// 7.7.65.10).
+#[test]
+fn only_an_address_the_link_layer_generated_is_our_resolvable_private_address() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect_to(&shared, Peer::new(LOCAL_RPA, true), false);
+    let packet = assert_some!(read(&hci));
+    assert_eq!((packet.code(), packet.octets().first()), (Some(0x3E), Some(&0x0A)));
+    // Subevent, status, handle, role, the peer's type and address, ours.
+    assert_eq!(packet.octets().get(12..18), Some(&[0; 6][..]), "the host's address reported as ours");
+    assert_eq!(packet.octets().get(18..24), Some(&CENTRAL_RPA[..]));
 }
 
 #[test]
@@ -1149,11 +1179,15 @@ fn with_set(shared: &Shared) -> Hci<'_> {
     let hci = initialised(shared);
     let le = LeEventMask::new().enable_le_enhanced_conn_complete_v1(true).enable_le_adv_set_terminated(true);
     assert_eq!(status_of(&hci, &LeSetEventMask::new(le)), Some(SUCCESS));
-    let params = [0, 1, 0, 0x30, 0, 0, 0x40, 0, 0, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0];
-    assert_eq!(raw_status(&hci, 0x2036, &params), Some(SUCCESS));
-    let address = LeSetAdvSetRandomAddr::new(AdvHandle::new(0), BdAddr::new([1, 2, 3, 4, 5, 0xC6]));
-    assert_eq!(status_of(&hci, &address), Some(SUCCESS));
+    assert_eq!(raw_status(&hci, 0x2036, &SET_PARAMS), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &set_address(SET_ADDRESS)), Some(SUCCESS));
     hci
+}
+
+/// LE Set Advertising Set Random Address of the set 0.
+#[cfg(feature = "extended-advertising")]
+fn set_address(address: [u8; 6]) -> LeSetAdvSetRandomAddr {
+    LeSetAdvSetRandomAddr::new(AdvHandle::new(0), BdAddr::new(address))
 }
 
 /// LE Set Extended Advertising Enable of the set 0 with a duration in units
@@ -1262,4 +1296,58 @@ fn enabling_the_advertising_set_again_starts_its_limits_again() {
     assert_eq!(status_of(&hci, &off), Some(SUCCESS));
     advertise_events(&shared, later, 10);
     assert!(read(&hci).is_none());
+}
+
+/// LE Set Random Address sets the device's random address, which extended
+/// advertising does not use: it succeeds while the set advertises, and the
+/// set keeps its own random address, which a connectable set keeps while it
+/// advertises (Core, Vol 4, Part E, 7.8.4 and 7.8.52).
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn the_device_s_random_address_leaves_the_advertising_set_s_own_alone() {
+    let shared = Shared::new();
+    let hci = with_set(&shared);
+    let set = Peer::new(SET_ADDRESS, true);
+    let device = LeSetRandomAddr::new(BdAddr::new([6, 5, 4, 3, 2, 0xC1]));
+    assert_eq!(status_of(&hci, &device), Some(SUCCESS));
+    assert_eq!(enable_set(&hci, 0, 0), Some(SUCCESS));
+    let settings = assert_some!(shared.advertising());
+    assert_eq!((settings.address, settings.own), (set, set), "not the set's address");
+    assert_eq!(status_of(&hci, &device), Some(SUCCESS), "refused while the set advertises");
+    assert_eq!(assert_some!(shared.advertising()).own, set);
+    let other = [7, 7, 7, 7, 7, 0xC7];
+    assert_eq!(status_of(&hci, &set_address(other)), Some(DISALLOWED));
+    // Disabled, the set takes a new address, and the device's still
+    // changes nothing.
+    assert_eq!(status_of(&hci, &LeSetExtAdvEnable::new(false, &[])), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &set_address(other)), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &device), Some(SUCCESS));
+    assert_eq!(enable_set(&hci, 0, 0), Some(SUCCESS));
+    assert_eq!(assert_some!(shared.advertising()).own, Peer::new(other, true));
+}
+
+/// A removed or cleared advertising set takes its random address with it:
+/// the set created anew advertises with own address type 0x01 only once the
+/// host gave it an address, not from the old set's nor from the device's
+/// (Core, Vol 4, Part E, 7.8.56).
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn a_removed_advertising_set_takes_its_random_address_with_it() {
+    let shared = Shared::new();
+    let hci = with_set(&shared);
+    let device = LeSetRandomAddr::new(BdAddr::new([6, 5, 4, 3, 2, 0xC1]));
+    assert_eq!(status_of(&hci, &device), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &LeClearAdvSets::new()), Some(SUCCESS));
+    assert_eq!(raw_status(&hci, 0x2036, &SET_PARAMS), Some(SUCCESS));
+    assert_eq!(enable_set(&hci, 0, 0), Some(INVALID_PARAMETERS));
+    assert!(shared.advertising().is_none());
+    assert_eq!(status_of(&hci, &set_address(SET_ADDRESS)), Some(SUCCESS));
+    assert_eq!(enable_set(&hci, 0, 0), Some(SUCCESS));
+    assert_eq!(assert_some!(shared.advertising()).own, Peer::new(SET_ADDRESS, true));
+    // Not while it advertises; once disabled, a removal as well.
+    assert_eq!(status_of(&hci, &LeRemoveAdvSet::new(AdvHandle::new(0))), Some(DISALLOWED));
+    assert_eq!(status_of(&hci, &LeSetExtAdvEnable::new(false, &[])), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &LeRemoveAdvSet::new(AdvHandle::new(0))), Some(SUCCESS));
+    assert_eq!(raw_status(&hci, 0x2036, &SET_PARAMS), Some(SUCCESS));
+    assert_eq!(enable_set(&hci, 0, 0), Some(INVALID_PARAMETERS));
 }

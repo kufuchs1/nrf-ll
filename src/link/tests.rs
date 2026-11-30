@@ -43,7 +43,7 @@ const SAMPLE_RPA: [u8; 6] = [0xAA, 0xFB, 0x0D, 0x94, 0x81, 0x70];
 fn connect(shared: &Shared) -> Epoch {
     shared.set_connected(true);
     shared.set_info(
-        (Peer::new([1, 2, 3, 4, 5, 0x40], true), None, Peer::new([9; 6], true)),
+        (Peer::new([1, 2, 3, 4, 5, 0x40], true), None, Peer::new([9; 6], true), false),
         ConnectionParams::new(12, 0, 600),
         (0, false),
     )
@@ -173,10 +173,10 @@ fn info_keeps_the_addresses_on_the_air_and_the_identity_apart() {
     let on_air = Peer::new([1, 2, 3, 4, 5, 0x40], true);
     let identity = Peer::new([6; 6], false);
     let local = Peer::new([0xAA, 0xFB, 0x0D, 0x94, 0x81, 0x70], true);
-    let epoch = shared.set_info((on_air, Some(identity), local), ConnectionParams::new(12, 0, 600), (5, true));
+    let epoch = shared.set_info((on_air, Some(identity), local, true), ConnectionParams::new(12, 0, 600), (5, true));
     let info = assert_some!(link.info());
     assert_eq!(info.epoch, epoch);
-    assert!(info.peer == on_air && info.identity == Some(identity) && info.local == local);
+    assert!(info.peer == on_air && info.identity == Some(identity) && info.local == local && info.local_generated);
     assert_eq!(info.params, ConnectionParams::new(12, 0, 600));
     assert_eq!(info.central_accuracy, 5);
     assert!(info.directed);
