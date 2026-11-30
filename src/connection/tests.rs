@@ -963,11 +963,12 @@ fn a_pause_needs_an_encrypted_request_and_a_plain_answer() {
 }
 
 /// While encryption starts or pauses, the central may reject a procedure of
-/// ours that crossed its request (Core, Vol 6, Part B, 5.1.3.1): the
-/// rejection ends our procedure, nothing answers it, and the link and the
-/// encryption procedure go on. A rejection of a procedure that does not run
-/// is as unexpected as any other PDU there and ends the link with a MIC
-/// failure, and so does a plain one on a link that was encrypted before:
+/// ours that crossed its request (taken as Zephyr's `ull_cp_rx` takes any
+/// rejection; Core, Vol 6, Part B, 5.1.3.1 names only the unknown
+/// response): the rejection ends our procedure, nothing answers it, and the
+/// link and the encryption procedure go on. A rejection of a procedure that
+/// does not run is as unexpected as any other PDU there and ends the link with
+/// a MIC failure, and so does a plain one on a link that was encrypted before:
 /// while encryption pauses, and during a key refresh until our
 /// `LL_START_ENC_REQ`.
 #[test]

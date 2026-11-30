@@ -3225,11 +3225,13 @@ impl Connection {
     /// indication. The central's own PHY procedure, whose `LL_PHY_REQ` takes
     /// the place of ours, is not ours: an unknown response naming
     /// `LL_PHY_REQ` refuses nothing then, while a rejection of our request
-    /// that crossed it still ends ours for the host. The central may send
-    /// these while it starts or pauses encryption (Core, Vol 6, Part B,
-    /// 5.1.3.1), for a request of ours that crossed its own, and Zephyr's
-    /// `ull_cp_rx` hands them to the local procedure then (`pdu_is_unknown`,
-    /// `pdu_is_any_reject`); when the encryption state takes them, it says
+    /// that crossed it still ends ours for the host. While the central starts
+    /// or pauses encryption, it may answer a request of ours that crossed
+    /// its own: after our `LL_ENC_RSP` with an unknown response (Core, Vol 6,
+    /// Part B, 5.1.3.1, which names no rejection), and Zephyr's `ull_cp_rx`
+    /// hands any rejection to the local procedure then as well
+    /// (`pdu_is_unknown`, `pdu_is_any_reject`), as nrf-ble does; when the
+    /// encryption state takes them, it says
     /// ([`Encryption::takes_refusal`]). Nothing answers them, so no PDU goes
     /// in front of the encryption procedure's.
     const fn refuses_ours(&self, code: u8, params: &[u8]) -> bool {

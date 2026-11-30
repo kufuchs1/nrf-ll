@@ -204,10 +204,11 @@ The link layer's security does not depend on the host, and the transport keeps i
   else ends the link with MIC Failure (0x3D), as the specification asks and Zephyr does; data is never acknowledged.
   The one exception is a refusal of a procedure this side started and that still waits (feature exchange, PHY, data
   length, connection parameters, ping): an `LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND` or `LL_REJECT_IND` the central sends
-  for a request of ours that crossed its own, which the specification expects after our `LL_ENC_RSP` (5.1.3.1) and
-  Zephyr takes in every phase. It ends that procedure as at any other time, nothing answers it, and the encryption
-  procedure goes on; one that names nothing of ours that runs still ends the link. On a link that was encrypted
-  before, while encryption pauses and during a key refresh, it counts only when it arrives encrypted, so an
+  for a request of ours that crossed its own. The specification names only the unknown response, after our
+  `LL_ENC_RSP` (5.1.3.1); the rejections are taken as Zephyr's `ull_cp_rx` takes any of them in every phase
+  (`pdu_is_any_reject`), and as nrf-ble does. It ends that procedure as at any other time, nothing answers it, and
+  the encryption procedure goes on; one that names nothing of ours that runs still ends the link. On a link that was
+  encrypted before, while encryption pauses and during a key refresh, it counts only when it arrives encrypted, so an
   unauthenticated packet cannot switch off LE 2M, the data length or the parameter request for the rest of the link;
   Zephyr takes it plain as well. A host without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing,
   0x06), and the link goes on unencrypted with no Encryption Change for the host, which gave the answer itself (as
@@ -266,8 +267,8 @@ host side.
   feature exchange, which it asks for again; a central without it on the link refuses it again, so it is not asked
   here. LE Ping is asked again when it is due, as the unknown response is an authenticated packet too, and an unknown
   response to our `LL_VERSION_IND`, which every link layer has, ends the link with LMP PDU Not Allowed (0x24), as in
-  Zephyr. A refusal that names nothing of ours that runs changes nothing. A link whose central sends nothing in its
-  first six
+  Zephyr. A refusal that names nothing of ours that runs ends nothing of ours; one that names the parameter request
+  or response still ends the central's own parameter request. A link whose central sends nothing in its first six
   intervals ends with 0x3E; the supervision timeout runs from the central's first packet, and starts again with the
   new timeout at the instant of a connection update (Core, Vol 6, Part B, 5.1.1; as Zephyr).
 - **What the central sends** is taken as Zephyr takes it. A central's `LL_PHY_REQ` is answered with `LL_PHY_RSP` and
@@ -372,9 +373,9 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
 - The supervision timer starts again at the instant of a connection update, with the new timeout, instead of
   counting that timeout from the last packet before the instant.
 - An `LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND` or `LL_REJECT_IND` for a procedure of ours that arrives while the
-  central's encryption procedure runs ends that procedure instead of the link (Core, Vol 6, Part B, 5.1.3.1), within
-  the limits above (plain only on the first start); an unknown response that names the central's own PHY procedure
-  no longer ends it.
+  central's encryption procedure runs ends that procedure instead of the link (the unknown response as Core, Vol 6,
+  Part B, 5.1.3.1 says, the rejections as Zephyr's `ull_cp_rx` takes them), within the limits above (plain only on
+  the first start); an unknown response that names the central's own PHY procedure no longer ends it.
 - A PDU the encryption procedure does not allow ends the link with MIC Failure (0x3D) instead of 0x24.
 - An encryption event the link layer held back for lack of room is queued before the link's end is reported, and
   holds back the next key request, so the kind of each start stays with its event.
