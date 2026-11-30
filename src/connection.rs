@@ -1722,7 +1722,11 @@ impl Connection {
                 // termination, and no data goes out. Zephyr rejects with
                 // `LL_REJECT_IND` and goes on unencrypted instead
                 // (`rp_enc_send_reject_ind` in `ull_llcp_enc.c`), which the
-                // specification does not allow after a pause.
+                // specification does not allow after a pause. The
+                // encryption procedure ends here: the termination's own
+                // deadline bounds the link from now on, and the host learns
+                // of PIN or Key Missing, not of a response timeout.
+                self.procedure_deadline = None;
                 if self.terminate.is_none() {
                     self.enqueue(Llid::Control, &[OP_TERMINATE_IND, ERROR_KEY_MISSING]);
                     self.terminate = Some((ERROR_KEY_MISSING, Termination::Queued));

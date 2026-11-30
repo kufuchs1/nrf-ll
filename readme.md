@@ -254,8 +254,10 @@ The link layer's security does not depend on the host, and the transport keeps i
   Zephyr takes it plain as well. A host without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing,
   0x06), and the link goes on unencrypted with no Encryption Change for the host, which gave the answer itself (as
   Zephyr; Core, Vol 6, Part D, 6.7); after a pause the link layer ends the link with `LL_TERMINATE_IND` and 0x06
-  instead (5.1.3.1), which the host learns from Disconnection Complete with that reason. The key request reaches the
-  host only after the link's connection complete event, also when a full event queue held that event back.
+  instead (5.1.3.1), which the host learns from Disconnection Complete with that reason once the central acknowledges
+  it or keeps the link alive until the termination's deadline, a supervision timeout after it was queued; the
+  encryption procedure's own timeout no longer runs then. The key request reaches the host only after the link's
+  connection complete event, also when a full event queue held that event back.
 - **Keys.** The long term key of LE Long Term Key Request Reply goes to the link layer, which overwrites it once the
   session key is derived, or when the link ends. The session key, IVs and CCM state are overwritten when the link
   ends, the resolving list's identity resolving keys when the host removes them or on a reset. The transport overwrites
