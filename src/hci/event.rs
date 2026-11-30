@@ -30,8 +30,6 @@ const KEY_REFRESH_COMPLETE: u8 = 0x30;
 const LE_META: u8 = 0x3E;
 /// Event code: Authenticated Payload Timeout Expired.
 const PAYLOAD_TIMEOUT_EXPIRED: u8 = 0x57;
-/// Event code: Encryption Change (v2).
-const ENCRYPTION_CHANGE_V2: u8 = 0x59;
 
 /// LE subevent: LE Connection Complete.
 const LE_CONNECTION_COMPLETE: u8 = 0x01;
@@ -58,9 +56,6 @@ const ROLE_PERIPHERAL: u8 = 0x01;
 /// Address type of an identity the resolving list resolved: public identity
 /// address. A random static identity is one more.
 const RESOLVED_PUBLIC: u8 = 0x02;
-/// The key size Encryption Change (v2) reports: the link layer always runs
-/// with the full 16 octets of the session key.
-const KEY_SIZE: u8 = 16;
 
 /// One event, built in place.
 #[derive(Clone, Copy)]
@@ -197,11 +192,9 @@ pub const fn disconnection(handle: u16, reason: u8) -> Packet {
     Packet::new(DISCONNECTION_COMPLETE).u8(0).u16(handle).u8(reason)
 }
 
-/// Encryption Change, v1 or with the key size v2.
-pub const fn encryption_change(status: u8, handle: u16, on: bool, v2: bool) -> Packet {
-    let event =
-        Packet::new(if v2 { ENCRYPTION_CHANGE_V2 } else { ENCRYPTION_CHANGE }).u8(status).u16(handle).u8(u8::from(on));
-    if v2 { event.u8(KEY_SIZE) } else { event }
+/// Encryption Change (v1).
+pub const fn encryption_change(status: u8, handle: u16, on: bool) -> Packet {
+    Packet::new(ENCRYPTION_CHANGE).u8(status).u16(handle).u8(if on { 1 } else { 0 })
 }
 
 /// Whether `address` is a resolvable private address: random, with the two

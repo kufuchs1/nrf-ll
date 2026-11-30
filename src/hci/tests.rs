@@ -2,12 +2,17 @@
 //! `bt-hci`'s own types, as `ExternalController` writes and reads them, with
 //! the link layer's side played by the test.
 
+extern crate alloc;
+
 use super::*;
 use crate::{
     connection::FEATURES,
-    link::{ACL_OUT_BUFFERS, ConnectionParams, LtkAnswer, ParamRange},
+    link::{ACL_IN_BUFFERS, ACL_OUT_BUFFERS, ConnectionParams, LtkAnswer, ParamRange},
     pdu::{Llid, Peer},
 };
+use alloc::{sync::Arc, task::Wake};
+#[cfg(feature = "extended-advertising")]
+use bt_hci::cmd::le::LeSetAdvEnable;
 use bt_hci::{
     ControllerToHostPacket,
     cmd::{
@@ -40,6 +45,7 @@ use bt_hci::{
 use core::{
     future::Future,
     pin::pin,
+    sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
@@ -227,7 +233,13 @@ fn the_controller_describes_itself_as_a_peripheral_without_a_public_address() {
     let (address_status, address) = assert_some!(exec(&hci, &ReadBdAddr::new()));
     assert_eq!((address_status, address.get(..6)), (SUCCESS, Some(&[0; 6][..])));
     let (features_status, features) = assert_some!(exec(&hci, &LeReadLocalSupportedFeatures::new()));
-    assert_eq!((features_status, features.get(..8)), (SUCCESS, Some(&FEATURES[..])));
+    // The link layer's features and LL Privacy, which the central never
+    // learns of.
+    let mut expected = FEATURES;
+    if let Some(first) = expected.first_mut() {
+        *first |= 0x40;
+    }
+    assert_eq!((features_status, features.get(..8)), (SUCCESS, Some(&expected[..])));
     let (commands_status, commands) = assert_some!(exec(&hci, &ReadLocalSupportedCmds::new()));
     assert_eq!(commands_status, SUCCESS);
     // Disconnect, LE Long Term Key Request Reply, LE Set PHY; no LE Create
@@ -335,7 +347,26 @@ fn data_of_a_key_whose_event_never_came_is_dropped_with_the_link() {
 }
 
 #[test]
-fn encryption_change_v2_replaces_v1_once_unmasked() {
+fn data_waiting_for_a_key_never_holds_up_the_end_of_its_link() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    // Two fragments under a key whose event the link layer could not queue,
+    // then the link ends: the link layer waits until the host read all data
+    // before it reports the end.
+    assert!(shared.push_acl_in(Llid::Start, &[2], 1));
+    assert!(shared.push_acl_in(Llid::Start, &[3], 1));
+    assert_eq!(read(&hci), None);
+    shared.set_connected(false);
+    assert_eq!(read(&hci), None);
+    assert_eq!(shared.acl_room(), ACL_IN_BUFFERS);
+    assert!(shared.try_push_event(Event::Disconnected(0x08)));
+    assert_eq!(event_head(&hci), Some((0x05, [0, 0, 0, 0x08])));
+}
+
+#[test]
+fn encryption_change_stays_v1_with_v2_unmasked_as_trouble_handles_v1_alone() {
     let shared = Shared::new();
     let hci = initialised(&shared);
     let page2 = EventMaskPage2::new().enable_encryption_change_v2(true);
@@ -347,12 +378,55 @@ fn encryption_change_v2_replaces_v1_once_unmasked() {
     let packet = assert_ok!(assert_some!(poll_once(hci.read::<ControllerToHostPacket<'_>>(&mut buffer))));
     let change = assert_some!(match packet {
         ControllerToHostPacket::Event(event) => {
-            if let Ok(HciEvent::EncryptionChangeV2(change)) = HciEvent::try_from(event) { Some(change) } else { None }
+            if let Ok(HciEvent::EncryptionChangeV1(change)) = HciEvent::try_from(event) { Some(change) } else { None }
         },
         ControllerToHostPacket::Acl(_) | ControllerToHostPacket::Sync(_) | ControllerToHostPacket::Iso(_) => None,
     });
-    assert_eq!(change.encryption_enabled, EncryptionEnabledLevel::OnE0OrAesCcm);
-    assert_eq!(change.encryption_key_size, 16);
+    assert_eq!(change.enabled, EncryptionEnabledLevel::OnE0OrAesCcm);
+}
+
+#[test]
+fn a_reader_already_waiting_wakes_for_a_command_response() {
+    /// Counts the wakes of a reader.
+    struct Counter(AtomicUsize);
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::Relaxed); }
+
+        fn wake_by_ref(self: &Arc<Self>) { self.0.fetch_add(1, Ordering::Relaxed); }
+    }
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    let counter = Arc::new(Counter(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut context = Context::from_waker(&waker);
+    let mut buffer = [0; PACKET_MAX];
+    let mut reading = pin!(hci.read::<ControllerToHostPacket<'_>>(&mut buffer));
+    assert!(reading.as_mut().poll(&mut context).is_pending());
+    assert!(write(&hci, &SetEventMask::new(EventMask::new().enable_le_meta(true))));
+    assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    assert!(reading.as_mut().poll(&mut context).is_ready());
+}
+
+#[test]
+fn requests_of_a_link_the_host_does_not_know_of_are_refused_at_once() {
+    let shared = Shared::new();
+    // The default masks leave out the LE Meta event: the link is not
+    // reported.
+    let hci = Hci::new(&shared);
+    connect(&shared);
+    assert_eq!(read(&hci), None);
+    assert!(shared.request_ltk([0; 8], [0; 2]));
+    assert_eq!(read(&hci), None);
+    assert_eq!(shared.take_ltk(), Some(LtkAnswer::Missing));
+}
+
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn legacy_advertising_commands_are_disallowed_beside_extended_ones_but_disabling_succeeds() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    assert_eq!(status_of(&hci, &LeSetAdvEnable::new(false)), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &LeSetAdvEnable::new(true)), Some(DISALLOWED));
 }
 
 #[test]

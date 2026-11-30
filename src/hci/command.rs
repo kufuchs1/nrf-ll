@@ -63,19 +63,14 @@ const LE_READ_LOCAL_FEATURES: u16 = 0x2003;
 /// LE Set Random Address.
 const LE_SET_RANDOM_ADDRESS: u16 = 0x2005;
 /// LE Set Advertising Parameters.
-#[cfg(not(feature = "extended-advertising"))]
 const LE_SET_ADV_PARAMS: u16 = 0x2006;
 /// LE Read Advertising Physical Channel Tx Power.
-#[cfg(not(feature = "extended-advertising"))]
 const LE_READ_ADV_TX_POWER: u16 = 0x2007;
 /// LE Set Advertising Data.
-#[cfg(not(feature = "extended-advertising"))]
 const LE_SET_ADV_DATA: u16 = 0x2008;
 /// LE Set Scan Response Data.
-#[cfg(not(feature = "extended-advertising"))]
 const LE_SET_SCAN_DATA: u16 = 0x2009;
 /// LE Set Advertising Enable.
-#[cfg(not(feature = "extended-advertising"))]
 const LE_SET_ADV_ENABLE: u16 = 0x200A;
 /// LE Read Filter Accept List Size.
 const LE_READ_ACCEPT_LIST_SIZE: u16 = 0x200F;
@@ -99,6 +94,8 @@ const LE_ENABLE_ENCRYPTION: u16 = 0x2019;
 const LE_LTK_REPLY: u16 = 0x201A;
 /// LE Long Term Key Request Negative Reply.
 const LE_LTK_NEGATIVE_REPLY: u16 = 0x201B;
+/// LE Read Supported States.
+const LE_READ_STATES: u16 = 0x201C;
 /// LE Remote Connection Parameter Request Reply.
 const LE_PARAMS_REPLY: u16 = 0x2020;
 /// LE Remote Connection Parameter Request Negative Reply.
@@ -167,6 +164,25 @@ const UNKNOWN_SET: u8 = 0x42;
 /// The LMP features of an LE only controller: BR/EDR Not Supported (bit 37)
 /// and LE Supported (Controller) (bit 38).
 const LMP_FEATURES: [u8; 8] = [0, 0, 0, 0, 0x60, 0, 0, 0];
+/// The link layer's features as the host learns them: with LL Privacy (bit
+/// 6), which the controller has (the resolving list and address
+/// resolution) but which is not exchanged with the central, as Zephyr masks
+/// it from its feature exchange (`LL_FEAT_BIT_MASK_VALID`).
+const HOST_FEATURES: [u8; 8] = {
+    let mut features = FEATURES;
+    features[0] |= 0x40;
+    features
+};
+/// The supported states (Core, Vol 4, Part E, 7.8.27): one at a time, never
+/// two together. Legacy advertising: non-connectable (bit 0), scannable (1),
+/// connectable (2) and high duty cycle directed advertising (3); extended
+/// advertising: connectable alone. Low duty cycle directed advertising (29)
+/// and the peripheral's connection state (7) with either.
+const STATES: u64 = if cfg!(feature = "extended-advertising") {
+    (1 << 2_u32) | (1 << 7_u32) | (1 << 29_u32)
+} else {
+    0x0F | (1 << 7_u32) | (1 << 29_u32)
+};
 /// HCI and LMP subversion.
 const SUBVERSION: [u8; 2] = [0, 0];
 /// Own address type: random.
@@ -208,6 +224,7 @@ const COMMANDS: &[(usize, u8)] = &[
     (27, 7), // LE Rand
     (28, 1), // LE Long Term Key Request Reply
     (28, 2), // LE Long Term Key Request Negative Reply
+    (28, 3), // LE Read Supported States
     (32, 4), // Read Authenticated Payload Timeout
     (32, 5), // Write Authenticated Payload Timeout
     (33, 4), // LE Remote Connection Parameter Request Reply
@@ -406,6 +423,14 @@ impl Hci<'_> {
                 self.clear_set(opcode)
             },
             LE_CLEAR_SETS => self.clear_set(opcode),
+            // Legacy advertising commands besides the extended ones: the
+            // specification refuses the mix with Command Disallowed (Core,
+            // Vol 4, Part E, 3.1.1). Disabling, which a host sends when it
+            // gives up on advertising, succeeds, as there is nothing to stop.
+            LE_SET_ADV_ENABLE if params.u8()? == 0 => Ok(done(opcode, SUCCESS)),
+            LE_SET_ADV_PARAMS | LE_READ_ADV_TX_POWER | LE_SET_ADV_DATA | LE_SET_SCAN_DATA | LE_SET_ADV_ENABLE => {
+                Err(DISALLOWED)
+            },
             _ => Err(UNKNOWN_COMMAND),
         }
     }
@@ -461,7 +486,8 @@ impl Hci<'_> {
                     Ok(event::command_complete(opcode, &[SUCCESS, low, high, count, 0, 0, 0]))
                 }
             },
-            LE_READ_LOCAL_FEATURES => Ok(with_status(opcode, &FEATURES)),
+            LE_READ_LOCAL_FEATURES => Ok(with_status(opcode, &HOST_FEATURES)),
+            LE_READ_STATES => Ok(with_status(opcode, &STATES.to_le_bytes())),
             LE_SET_RANDOM_ADDRESS => {
                 let address = params.array::<6>()?;
                 Ok(done(opcode, status_of(self.link.set_identity(address))))
@@ -495,7 +521,10 @@ impl Hci<'_> {
             LE_ENABLE_ENCRYPTION => Err(DISALLOWED),
             LE_LTK_REPLY => {
                 let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
+                let epoch = match self.epoch(handle) {
+                    Ok(epoch) => epoch,
+                    Err(refusal) => return Ok(refused_for(opcode, refusal, handle)),
+                };
                 let mut key = params.array::<16>()?;
                 let result = self.link.ltk_reply(epoch, Some(key));
                 crypto::wipe(&mut key);
@@ -503,18 +532,27 @@ impl Hci<'_> {
             },
             LE_LTK_NEGATIVE_REPLY => {
                 let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
+                let epoch = match self.epoch(handle) {
+                    Ok(epoch) => epoch,
+                    Err(refusal) => return Ok(refused_for(opcode, refusal, handle)),
+                };
                 Ok(done_for(opcode, status_of(self.link.ltk_reply(epoch, None)), handle))
             },
             LE_PARAMS_REPLY => {
                 let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
+                let epoch = match self.epoch(handle) {
+                    Ok(epoch) => epoch,
+                    Err(refusal) => return Ok(refused_for(opcode, refusal, handle)),
+                };
                 let range = range(params)?;
                 Ok(done_for(opcode, status_of(self.link.reply_params(epoch, Ok(range))), handle))
             },
             LE_PARAMS_NEGATIVE_REPLY => {
                 let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
+                let epoch = match self.epoch(handle) {
+                    Ok(epoch) => epoch,
+                    Err(refusal) => return Ok(refused_for(opcode, refusal, handle)),
+                };
                 let reason = params.u8()?;
                 Ok(done_for(opcode, status_of(self.link.reply_params(epoch, Err(reason))), handle))
             },
@@ -522,12 +560,15 @@ impl Hci<'_> {
         }
     }
 
-    /// Runs an LE command of data length, privacy and PHY.
+    /// Runs an LE command of data length and privacy.
     fn le_link(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
         match opcode {
             LE_SET_DATA_LENGTH => {
                 let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
+                let epoch = match self.epoch(handle) {
+                    Ok(epoch) => epoch,
+                    Err(refusal) => return Ok(refused_for(opcode, refusal, handle)),
+                };
                 let (octets, time) = (params.u16()?, params.u16()?);
                 Ok(done_for(opcode, status_of(self.link.set_data_length(epoch, octets, time)), handle))
             },
@@ -599,10 +640,23 @@ impl Hci<'_> {
                 });
                 Ok(done(opcode, status_of(result)))
             },
+            _ => self.le_phy(opcode, params),
+        }
+    }
+
+    /// Runs an LE command of the PHY.
+    fn le_phy(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
+        match opcode {
             LE_READ_PHY => {
                 let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
-                let [rx, tx] = self.link.phy(epoch).map_err(status)?;
+                let epoch = match self.epoch(handle) {
+                    Ok(epoch) => epoch,
+                    Err(refusal) => return Ok(refused_for(opcode, refusal, handle)),
+                };
+                let [rx, tx] = match self.link.phy(epoch) {
+                    Ok(phys) => phys,
+                    Err(error) => return Ok(refused_for(opcode, status(error), handle)),
+                };
                 let [low, high] = handle.to_le_bytes();
                 Ok(event::command_complete(opcode, &[SUCCESS, low, high, tx, rx]))
             },
@@ -656,14 +710,23 @@ impl Hci<'_> {
             HOST_BUFFER_SIZE => Ok(done(opcode, SUCCESS)),
             READ_PAYLOAD_TIMEOUT => {
                 let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
-                let timeout = self.link.payload_timeout(epoch).map_err(status)?;
+                let epoch = match self.epoch(handle) {
+                    Ok(epoch) => epoch,
+                    Err(refusal) => return Ok(refused_for(opcode, refusal, handle)),
+                };
+                let timeout = match self.link.payload_timeout(epoch) {
+                    Ok(timeout) => timeout,
+                    Err(error) => return Ok(refused_for(opcode, status(error), handle)),
+                };
                 let ([low, high], [timeout_low, timeout_high]) = (handle.to_le_bytes(), timeout.to_le_bytes());
                 Ok(event::command_complete(opcode, &[SUCCESS, low, high, timeout_low, timeout_high]))
             },
             WRITE_PAYLOAD_TIMEOUT => {
                 let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
+                let epoch = match self.epoch(handle) {
+                    Ok(epoch) => epoch,
+                    Err(refusal) => return Ok(refused_for(opcode, refusal, handle)),
+                };
                 let timeout = params.u16()?;
                 Ok(done_for(opcode, status_of(self.link.set_payload_timeout(epoch, timeout)), handle))
             },
@@ -695,7 +758,10 @@ impl Hci<'_> {
             READ_BD_ADDR => Ok(with_status(opcode, &[0; 6])),
             READ_RSSI => {
                 let handle = params.u16()?;
-                let epoch = self.epoch(handle)?;
+                let epoch = match self.epoch(handle) {
+                    Ok(epoch) => epoch,
+                    Err(refusal) => return Ok(refused_for(opcode, refusal, handle)),
+                };
                 let [low, high] = handle.to_le_bytes();
                 let rssi = self.link.rssi(epoch).unwrap_or(127);
                 Ok(event::command_complete(opcode, &[SUCCESS, low, high, rssi.cast_unsigned()]))
@@ -731,13 +797,13 @@ impl Hci<'_> {
                 FIRST | COMPLETE => {
                     let mut data = Data::EMPTY;
                     if !data.append(octets) {
-                        return Err(INVALID_PARAMETERS);
+                        return Err(MEMORY_FULL);
                     }
                     state.adv_data = data;
                 },
                 INTERMEDIATE | LAST => {
                     if !state.adv_data.append(octets) {
-                        return Err(INVALID_PARAMETERS);
+                        return Err(MEMORY_FULL);
                     }
                 },
                 UNCHANGED if len == 0 => {},
@@ -921,6 +987,19 @@ const fn failed(opcode: u16, status: u8) -> Packet {
         | LE_SET_PHY
         | LE_ENABLE_ENCRYPTION => event::command_status(opcode, status),
         _ => done(opcode, status),
+    }
+}
+
+/// The Command Complete event of a command that returns the connection
+/// handle and failed for that link with `status`: the handle, and zeros for
+/// the values it would have returned (Read RSSI's strength, Read
+/// Authenticated Payload Timeout's timeout, LE Read PHY's two PHYs).
+const fn refused_for(opcode: u16, status: u8, handle: u16) -> Packet {
+    let [low, high] = handle.to_le_bytes();
+    match opcode {
+        READ_RSSI => event::command_complete(opcode, &[status, low, high, 0]),
+        READ_PAYLOAD_TIMEOUT | LE_READ_PHY => event::command_complete(opcode, &[status, low, high, 0, 0]),
+        _ => event::command_complete(opcode, &[status, low, high]),
     }
 }
 

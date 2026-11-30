@@ -1991,6 +1991,17 @@ impl Connection {
                 return false;
             }
         }
+        // An encryption change the queue had no room for: data under its key
+        // may wait for it at the host (`crate::hci` holds such data until
+        // the event announces the key), and the link's end waits until the
+        // host read all data.
+        if let Some((status, enabled)) = self.encryption_change.take() {
+            let refresh = self.encryption.procedure == Procedure::Refresh;
+            let event = Event::Encryption { on: enabled, refresh, status };
+            if matches!(select(shared.push_event(event), shared.reset_requested()).await, Either::Second(())) {
+                return false;
+            }
+        }
         while self.updates_owed.0 != 0 {
             let (owed, status, params) = self.updates_owed;
             if matches!(

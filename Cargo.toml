@@ -25,9 +25,8 @@ data-length = []
 event-timing = []
 directed-advertising = []
 extended-advertising = []
-# Registers the hardware RNG and the ECB as the global embassy-crypto
-# drivers for random numbers and AES-128, which TrouBLE's security manager
-# uses.
+# Registers the hardware RNG as embassy-crypto's global random number
+# driver, which TrouBLE's security manager draws from.
 embassy-crypto = ["dep:embassy-crypto"]
 
 [dependencies]

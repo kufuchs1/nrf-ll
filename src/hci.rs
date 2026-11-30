@@ -44,7 +44,8 @@
 //! Long Term Key Request Reply goes to the link layer, which overwrites it
 //! once the session key is derived; the identity resolving keys of LE Add
 //! Device To Resolving List go to the resolving list; the transport's own
-//! copies on the stack are overwritten after the call. A key request the
+//! copies, of the command and of each packet it reads out, are overwritten
+//! after use. A key request the
 //! host masked is answered negatively at once, and a central's connection
 //! parameter request it masked is rejected with Unsupported Remote Feature
 //! (0x1A), as Zephyr's controller does.
@@ -76,6 +77,7 @@ mod event;
 
 use crate::{
     advertiser::DATA_MAX,
+    crypto,
     link::{ACL_MAX, AclIn, AdvParams, Epoch, Error as LinkError, Event, Link, Shared},
 };
 use bt_hci::{
@@ -87,10 +89,13 @@ use core::{
     convert::Infallible,
     error::Error as CoreError,
     fmt::{self, Display, Formatter},
+    mem,
 };
+use embassy_futures::select::select;
 use embassy_sync::{
-    blocking_mutex::{Mutex, raw::CriticalSectionRawMutex},
+    blocking_mutex::{Mutex, raw::PanicRawMutex},
     channel::Channel,
+    signal::Signal,
 };
 use embedded_io::{Error as IoError, ErrorKind, ErrorType};
 use event::{EVENT_MAX, Packet};
@@ -146,8 +151,6 @@ const MASK_LE_META: u64 = 1 << 61;
 const MASK_DEFAULT: u64 = 0x0000_1FFF_FFFF_FFFF;
 /// Event mask page 2: Authenticated Payload Timeout Expired.
 const MASK2_PAYLOAD_TIMEOUT: u64 = 1 << 23;
-/// Event mask page 2: Encryption Change (v2).
-const MASK2_ENCRYPTION_CHANGE_V2: u64 = 1 << 25;
 /// LE event mask: LE Connection Complete.
 const LE_MASK_CONNECTION: u64 = 1 << 0;
 /// LE event mask: LE Connection Update Complete.
@@ -295,6 +298,9 @@ struct State {
     masks:       Masks,
     /// The handle the next link gets.
     next_handle: u16,
+    /// Whether the host sent a packet beyond its credits since it last
+    /// learned of one: Data Buffer Overflow.
+    overflow:    bool,
     /// The scan response data.
     scan_data:   Data,
     /// The handle of the advertising set, once the host created it.
@@ -319,6 +325,7 @@ impl State {
             link: None,
             masks: Masks::DEFAULT,
             next_handle: 0,
+            overflow: false,
             scan_data: Data::EMPTY,
             #[cfg(feature = "extended-advertising")]
             set: None,
@@ -337,13 +344,23 @@ enum Output {
 }
 
 /// The link layer as an HCI controller: see the module documentation.
+///
+/// Its state sits behind Embassy's `PanicRawMutex`, which holds no
+/// interrupts off: the transport copies advertising data and received
+/// fragments under its lock, which must never delay the link layer's
+/// interrupt. It is used from thread mode, or from one executor; a lock
+/// taken again from inside its own lock, or from an interrupt that preempts
+/// it, panics.
 pub struct Hci<'shared> {
     /// The link API.
     link:      Link<'shared>,
     /// Command Complete and Command Status events for the host.
-    responses: Channel<CriticalSectionRawMutex, Packet, 2>,
+    responses: Channel<PanicRawMutex, Packet, 2>,
     /// The transport's state.
-    state:     Mutex<CriticalSectionRawMutex, State>,
+    state:     Mutex<PanicRawMutex, State>,
+    /// A command's response or an event of the transport's own waits: wakes
+    /// the reader, which otherwise waits only on the link layer.
+    written:   Signal<PanicRawMutex, ()>,
 }
 
 impl<'shared> Hci<'shared> {
@@ -401,7 +418,9 @@ impl<'shared> Hci<'shared> {
             (state.masks, handle)
         });
         let info = found?;
-        let enhanced = masks.connection()?;
+        // The set ended with the connection, whether or not the host hears
+        // of the link: Advertising Set Terminated comes after the connection
+        // complete event.
         #[cfg(feature = "extended-advertising")]
         self.state.lock(|state| {
             state.extra = state
@@ -409,11 +428,17 @@ impl<'shared> Hci<'shared> {
                 .filter(|_| masks.le(LE_MASK_SET_TERMINATED))
                 .map(|set| event::set_terminated(SUCCESS, set, handle));
         });
+        let enhanced = masks.connection()?;
         Some(event::connection_complete(handle, &info, enhanced))
     }
 
-    /// Encryption Change, v2 where unmasked, or Encryption Key Refresh
-    /// Complete for a key refresh, of the link with `handle`.
+    /// Encryption Change, or Encryption Key Refresh Complete for a key
+    /// refresh, of the link with `handle`.
+    ///
+    /// Always the first version of Encryption Change, as Zephyr's controller
+    /// sends it: the second adds only the key size, which is always 16 octets
+    /// here, and `TrouBLE` handles the first alone, although it unmasks the
+    /// second.
     fn encryption(masks: Masks, handle: u16, (on, refresh, status): (bool, bool, u8)) -> Option<Packet> {
         if refresh && status == SUCCESS {
             return (masks.page1 & MASK_KEY_REFRESH != 0).then(|| event::key_refresh(status, handle));
@@ -421,11 +446,7 @@ impl<'shared> Hci<'shared> {
         // As Zephyr: a link that did not come out encrypted without an
         // error of its own reports Unspecified Error.
         let reported = if status != SUCCESS || on { status } else { UNSPECIFIED };
-        if masks.page2 & MASK2_ENCRYPTION_CHANGE_V2 != 0 {
-            Some(event::encryption_change(reported, handle, on, true))
-        } else {
-            (masks.page1 & MASK_ENCRYPTION_CHANGE != 0).then(|| event::encryption_change(reported, handle, on, false))
-        }
+        (masks.page1 & MASK_ENCRYPTION_CHANGE != 0).then(|| event::encryption_change(reported, handle, on))
     }
 
     /// The epoch of the link with `handle`, if the host knows of it.
@@ -449,7 +470,32 @@ impl<'shared> Hci<'shared> {
         if received == Event::AdvertisingTimeout {
             return self.advertising_timeout(masks);
         }
-        let current = link.filter(|known| known.reported)?;
+        let Some(current) = link.filter(|known| known.reported) else {
+            // A request of a link the host does not know of is refused at
+            // once rather than left to the link layer's timeouts.
+            if let Some(unknown) = link {
+                match received {
+                    Event::LtkRequest { ediv: _, rand: _ } => _ = self.link.ltk_reply(unknown.epoch, None),
+                    Event::ParamsRequested(_) => {
+                        _ = self.link.reply_params(unknown.epoch, Err(UNSUPPORTED_REMOTE));
+                    },
+                    Event::AdvertisingTimeout
+                    | Event::Connected(_)
+                    | Event::DataLength(_)
+                    | Event::Disconnected(_)
+                    | Event::Encryption { on: _, refresh: _, status: _ }
+                    | Event::ParamsUpdated { params: _, status: _ }
+                    | Event::PayloadTimeout
+                    | Event::PhyUpdated { rx: _, status: _, tx: _ }
+                    | Event::RemoteFeatures { features: _, status: _ }
+                    | Event::RemoteVersion(_) => {},
+                }
+            }
+            if matches!(received, Event::Disconnected(_)) {
+                self.state.lock(|state| state.link = None);
+            }
+            return None;
+        };
         let handle = current.handle;
         match received {
             Event::AdvertisingTimeout | Event::Connected(_) => None,
@@ -506,7 +552,7 @@ impl<'shared> Hci<'shared> {
         // A central's connection parameter requests go to the host, which
         // answers them, or has them rejected by masking their event.
         link.set_host_decides_params(true);
-        Self { link, responses: Channel::new(), state: Mutex::new(State::new()) }
+        Self { link, responses: Channel::new(), state: Mutex::new(State::new()), written: Signal::new() }
     }
 
     /// The next fragment or event in the order the module documentation
@@ -525,7 +571,14 @@ impl<'shared> Hci<'shared> {
                 if let Some(handle) = self.reported_handle() {
                     return Some(Output::Acl(acl, handle));
                 }
-                continue;
+                // No link the host knows of: the fragment may belong to a link
+                // whose connection event the link layer queued after the
+                // fragment was taken. That event goes first.
+                let Some(next) = self.link.try_event() else { continue };
+                self.state.lock(|state| {
+                    state.stash_acl = Some(acl);
+                    state.stash_event = Some(next);
+                });
             }
             let taken = self.state.lock(|state| state.stash_event.take()).or_else(|| self.link.try_event());
             if let Some(next) = taken {
@@ -557,7 +610,17 @@ impl<'shared> Hci<'shared> {
                 continue;
             }
             if self.state.lock(|state| state.stash_acl.is_some()) {
-                return None;
+                // The fragment waits for the encryption event of its key.
+                // Should the link have ended without one, nothing announces the
+                // key: the fragment and the rest of the link's data are
+                // dropped, so the link layer, which reports the end only once
+                // the host read all data, is never held up.
+                let epoch = self.link.info().map(|info| info.epoch);
+                if self.state.lock(|state| state.link.is_some_and(|current| Some(current.epoch) == epoch)) {
+                    return None;
+                }
+                self.state.lock(|state| state.stash_acl = None);
+                continue;
             }
             let acl = self.link.try_acl()?;
             self.state.lock(|state| state.stash_acl = Some(acl));
@@ -573,6 +636,9 @@ impl<'shared> Hci<'shared> {
         }
         if let Some(extra) = self.state.lock(|state| state.extra.take()) {
             return Some(Output::Event(extra));
+        }
+        if self.state.lock(|state| mem::take(&mut state.overflow)) {
+            return Some(Output::Event(event::buffer_overflow()));
         }
         if let Some(packet) = self.completed() {
             return Some(Output::Event(packet));
@@ -611,7 +677,8 @@ impl<'shared> Hci<'shared> {
         let Ok(epoch) = self.epoch(raw & HANDLE_MASK) else { return };
         let start = (raw >> 12_u16) & 0b11 != PB_CONTINUING;
         if self.link.try_send(epoch, start, payload) == Err(LinkError::Full) {
-            self.state.lock(|state| state.extra = Some(event::buffer_overflow()));
+            self.state.lock(|state| state.overflow = true);
+            self.written.signal(());
         }
     }
 }
@@ -631,7 +698,7 @@ impl Transport for Hci<'_> {
                 break next;
             }
             let acl = self.state.lock(|state| state.stash_acl.is_none());
-            self.link.output_changed(acl).await;
+            _ = select(self.link.output_changed(acl), self.written.wait()).await;
         };
         let mut bytes = [0_u8; PACKET_MAX];
         let (kind, len) = match output {
@@ -656,7 +723,10 @@ impl Transport for Hci<'_> {
             },
         };
         let mut reader = bytes.get(..len).unwrap_or_default();
-        Ok(P::read_hci(kind, &mut reader, rx)?)
+        let packet = P::read_hci(kind, &mut reader, rx);
+        // The copy may hold data the link received encrypted.
+        crypto::wipe(&mut bytes);
+        Ok(packet?)
     }
 
     #[inline]
@@ -682,11 +752,15 @@ impl Transport for Hci<'_> {
                     let opcode = u16::from_le_bytes([low, high]);
                     if let Some(response) = self.command(opcode, params).await {
                         self.responses.send(response).await;
+                        self.written.signal(());
                     }
                 },
                 PacketKind::AclData => self.write_acl(packet),
                 PacketKind::SyncData | PacketKind::Event | PacketKind::IsoData => {},
             }
+            // The copy holds the keys of LE Long Term Key Request Reply, LE
+            // Add Device To Resolving List and LE Encrypt.
+            crypto::wipe(&mut bytes);
             Ok(())
         }
     }
