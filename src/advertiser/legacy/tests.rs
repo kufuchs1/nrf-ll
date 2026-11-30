@@ -3,7 +3,9 @@
 
 use super::*;
 #[cfg(feature = "directed-advertising")]
-use crate::advertiser::tests::{CENTRAL, LOCAL_IRK, SAMPLE_IRK, SAMPLE_PRAND, SAMPLE_RPA, directed, resolves, rpa};
+use crate::advertiser::tests::{CENTRAL, LOCAL_IRK, SAMPLE_IRK, SAMPLE_PRAND, SAMPLE_RPA, directed};
+use crate::advertiser::tests::{bonded, bonded_settings, resolves, rpa};
+use core::cell::Cell;
 
 #[cfg(feature = "directed-advertising")]
 #[test]
@@ -48,4 +50,35 @@ fn the_data_takes_31_octets_each_and_a_longer_one_changes_neither() {
     assert!(settings.set_data(&[2, 1, 6], &[]));
     assert_eq!((&settings.data[..4], settings.len), (&[2, 1, 6, 0][..], 3));
     assert_eq!((settings.scan_data, settings.scan_len), ([0; SCAN_DATA_MAX], 0));
+}
+
+#[test]
+fn a_scan_request_tries_only_the_keys_of_the_accept_list_s_peers() {
+    let mut settings = bonded_settings();
+    settings.filter_policy = 0x01;
+    let (first, first_irk, _) = bonded(1);
+    let (sixth, sixth_irk, _) = bonded(6);
+    assert!(settings.filter.add(first));
+    assert!(settings.filter.add(sixth));
+    let tries = Cell::new(0_u32);
+    let counted = |irk, address| {
+        tries.set(tries.get().strict_add(1));
+        resolves(irk, address)
+    };
+    assert!(accepts_scan_with(&settings, rpa(first_irk, [4, 5, 6]), counted));
+    assert!(accepts_scan_with(&settings, rpa(sixth_irk, [4, 5, 6]), counted));
+    // Refused after one try for each of the accept list's two peers, not
+    // the resolving list's eight, within the interframe space.
+    let (_, fifth_irk, _) = bonded(5);
+    for scanner in [rpa(fifth_irk, [4, 5, 6]), rpa([0x77; 16], [4, 5, 6])] {
+        tries.set(0);
+        assert!(!accepts_scan_with(&settings, scanner, counted));
+        assert_eq!(tries.get(), 2);
+    }
+    // The identity of a peer in network privacy is refused, whatever the
+    // filter policy; a scan request filter alone does not hold up the
+    // connection requests.
+    settings.filter_policy = 0;
+    assert!(!accepts_scan_with(&settings, first, counted));
+    assert!(accepts_scan_with(&settings, rpa(fifth_irk, [4, 5, 6]), counted));
 }

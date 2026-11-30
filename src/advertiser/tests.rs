@@ -4,9 +4,11 @@
 
 use super::*;
 use crate::{
+    advertiser::privacy::RESOLVING_LIST_SIZE,
     crypto::{resolvable_address_with, resolves_with},
     test_aes::software,
 };
+use core::cell::Cell;
 
 /// The identity resolving key of the sample of the random address hash
 /// function ah (Core, Vol 3, Part H, D.7), `ec0234a3 57c8ad05 341010a6
@@ -69,9 +71,39 @@ fn connect_ind(central: Peer, advertiser: Peer) -> [u8; 36] {
 
 /// Whether `settings` accept a connection request from `central`, parsed
 /// as the advertising event parses it, resolving in software.
-fn accepts(settings: &Settings, central: Peer) -> bool {
+fn accepts(settings: &Settings, central: Peer) -> bool { accepts_with(settings, central, resolves) }
+
+/// [`accepts`], with `resolves` deciding whether an address resolves with a
+/// key.
+fn accepts_with<Resolves>(settings: &Settings, central: Peer, resolves: Resolves) -> bool
+where
+    Resolves: Fn([u8; 16], [u8; 6]) -> bool + Copy,
+{
     parse(&connect_ind(central, settings.own), settings.own)
         .is_some_and(|request| settings.accepts_connection_with(request.central(), resolves))
+}
+
+/// The bonded peer `index`, one of eight: its public identity, its key and
+/// our local key for it.
+pub(super) const fn bonded(index: u8) -> (Peer, [u8; 16], [u8; 16]) {
+    (Peer::new([index, 1, 2, 3, 4, 5], false), [0x10_u8.wrapping_add(index); 16], [0x40_u8.wrapping_add(index); 16])
+}
+
+/// Undirected advertising from a private address with address resolution,
+/// and the resolving list as a host with eight bonds fills it: the zero
+/// public identity with only [`LOCAL_IRK`], as `TrouBLE` lists it, and the
+/// eight [`bonded`] peers in network privacy.
+pub(super) fn bonded_settings() -> Settings {
+    let mut settings = Settings::new();
+    assert!(settings.resolving.add_keys(Peer::new([0; 6], false), [0; 16], LOCAL_IRK));
+    for index in 0..8 {
+        let (peer, irk, local) = bonded(index);
+        assert!(settings.resolving.add_keys(peer, irk, local));
+    }
+    settings.resolution_enabled = true;
+    settings.private = true;
+    settings.own = rpa(LOCAL_IRK, [7, 8, 9]);
+    settings
 }
 
 /// A connection request as the variant's event parses it: a `CONNECT_IND`.
@@ -204,4 +236,103 @@ fn the_peer_the_host_names_selects_the_local_key() {
     // A listed peer without a local key: the identity address.
     assert!(list.add_keys(other, [0x77; 16], [0; 16]));
     assert_eq!(list.local_key(other, false), None);
+}
+
+#[test]
+fn eight_peers_fit_beside_the_local_entry_and_each_address_resolves_to_its_own() {
+    let settings = bonded_settings();
+    // The local entry and eight peers: the list is full.
+    assert_eq!(RESOLVING_LIST_SIZE, 1 + 8);
+    let mut full = settings.resolving;
+    let ninth = Peer::new([8, 1, 2, 3, 4, 5], false);
+    assert!(!full.can_add(ninth));
+    assert!(!full.add_keys(ninth, [0x77; 16], LOCAL_IRK));
+    // A listed peer may still take new keys.
+    let (third, _, local) = bonded(3);
+    assert!(full.can_add(third));
+    assert!(full.add_keys(third, [0x66; 16], local));
+    // Each peer's private address resolves to that peer's identity, also
+    // the last one listed; a stranger's to none.
+    for index in 0..8 {
+        let (peer, irk, _) = bonded(index);
+        assert_eq!(settings.resolve_with(rpa(irk, [index, 0x34, 0x56]), resolves), Some(peer));
+    }
+    assert_eq!(settings.resolve_with(rpa([0x77; 16], [0x12, 0x34, 0x56]), resolves), None);
+}
+
+#[test]
+fn the_filter_policy_tries_only_the_keys_of_the_accept_list_s_peers() {
+    let mut settings = bonded_settings();
+    settings.filter_policy = 0x02;
+    let (second, second_irk, _) = bonded(2);
+    let (seventh, seventh_irk, _) = bonded(7);
+    assert!(settings.filter.add(second));
+    assert!(settings.filter.add(seventh));
+    let tries = Cell::new(0_u32);
+    let counted = |irk, address| {
+        tries.set(tries.get().strict_add(1));
+        resolves(irk, address)
+    };
+    assert!(accepts_with(&settings, rpa(second_irk, [1, 2, 3]), counted));
+    assert!(accepts_with(&settings, rpa(seventh_irk, [1, 2, 3]), counted));
+    // A bonded peer the accept list does not hold and a stranger are
+    // refused after one try for each of the list's two peers, not eight:
+    // the check runs within the interframe space.
+    let (_, third_irk, _) = bonded(3);
+    for central in [rpa(third_irk, [1, 2, 3]), rpa([0x77; 16], [1, 2, 3])] {
+        tries.set(0);
+        assert!(!accepts_with(&settings, central, counted));
+        assert_eq!(tries.get(), 2);
+    }
+    // Without the filter, anyone, with no key tried.
+    settings.filter_policy = 0;
+    tries.set(0);
+    assert!(accepts_with(&settings, rpa([0x77; 16], [1, 2, 3]), counted));
+    assert_eq!(tries.get(), 0);
+}
+
+#[test]
+fn each_peer_keeps_its_own_privacy_mode() {
+    let mut settings = bonded_settings();
+    for index in (0..8).step_by(2) {
+        assert!(settings.resolving.set_mode(bonded(index).0, true));
+    }
+    for index in 0..8 {
+        let (peer, irk, _) = bonded(index);
+        // The identity only in device privacy, a private address in both.
+        assert_eq!(accepts(&settings, peer), index.is_multiple_of(2), "peer {index}");
+        assert!(accepts(&settings, rpa(irk, [index, 2, 3])));
+    }
+    // An identity the list does not hold, and the local entry's, which has
+    // no peer key, are taken as they are.
+    assert!(accepts(&settings, Peer::new([8, 1, 2, 3, 4, 5], false)));
+    assert!(accepts(&settings, Peer::new([0; 6], false)));
+    // A peer's mode changes alone.
+    assert!(settings.resolving.set_mode(bonded(4).0, false));
+    assert!(!accepts(&settings, bonded(4).0));
+    assert!(accepts(&settings, bonded(6).0));
+}
+
+#[test]
+fn directed_advertising_to_each_peer_takes_that_peer_s_addresses_and_key_alone() {
+    for index in 0..8 {
+        let (peer, irk, local) = bonded(index);
+        let mut settings = bonded_settings();
+        settings.kind = Kind::DirectedLowDuty;
+        settings.peer = peer;
+        // Our address for it comes from its own local key.
+        assert_eq!(settings.resolving.local_key(peer, true), Some(local));
+        assert!(accepts(&settings, rpa(irk, [0x12, 0x34, index])));
+        for other in (0..8).filter(|&other| other != index) {
+            assert!(!accepts(&settings, rpa(bonded(other).1, [0x12, 0x34, index])), "peer {index}, {other}");
+        }
+        // A stranger costs one try, with the target's key.
+        let tries = Cell::new(0_u32);
+        let counted = |key, address| {
+            tries.set(tries.get().strict_add(1));
+            resolves(key, address)
+        };
+        assert!(!accepts_with(&settings, rpa([0x77; 16], [1, 2, 3]), counted));
+        assert_eq!(tries.get(), 1);
+    }
 }

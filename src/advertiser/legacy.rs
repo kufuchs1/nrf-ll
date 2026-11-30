@@ -4,6 +4,7 @@
 use super::{CHANNELS, LISTEN_US, Settings};
 use crate::{
     clock::{At, Clock, Micros},
+    crypto,
     pdu::{
         ADV_ACCESS_ADDRESS,
         ADV_CRC_INIT,
@@ -136,17 +137,25 @@ impl Kind {
 
 /// Whether a scanner gets a scan response. With the filter accept list, a
 /// resolvable private address counts as the identity it resolves to. This
-/// runs within the interframe space: resolving takes one AES block of about
-/// 7 us per listed peer, and only for an address of the resolvable type that
-/// is not listed itself.
-fn accepts_scan(settings: &Settings, scanner: Peer) -> bool {
+/// runs within the interframe space: resolving takes one AES block per key,
+/// only for an address of the resolvable type that is not listed itself,
+/// and only with the keys of the filter accept list's devices, at most four
+/// (see [`super::privacy::RESOLVING_LIST_SIZE`]).
+fn accepts_scan(settings: &Settings, scanner: Peer) -> bool { accepts_scan_with(settings, scanner, crypto::resolves) }
+
+/// [`accepts_scan`], with `resolves` deciding whether an address resolves
+/// with a key.
+fn accepts_scan_with<Resolves>(settings: &Settings, scanner: Peer, resolves: Resolves) -> bool
+where
+    Resolves: Fn([u8; 16], [u8; 6]) -> bool,
+{
     if settings.resolution_enabled && !settings.resolving.accepts_identity(scanner) {
         return false;
     }
     matches!(settings.kind, Kind::ConnectableUndirected | Kind::Scannable)
         && (settings.filter_policy & 0x01 == 0
             || settings.filter.contains(scanner)
-            || settings.resolve(scanner).is_some_and(|identity| settings.filter.contains(identity)))
+            || settings.resolve_among(scanner, |identity| settings.filter.contains(identity), resolves).is_some())
 }
 
 /// Runs one advertising event on the enabled channels. Returns a valid
@@ -194,12 +203,13 @@ fn turnaround_missed(radio: &mut Radio<'_>) {
 
 /// Sends the advertisement on one channel and serves a request that follows.
 ///
-/// The scan request checks run within the interframe space, with up to two
-/// address resolutions on the ECB for the filter accept list, which may not
-/// fit on the 16 MHz Cortex-M0. So once the request's access address came,
-/// the radio points at the scan response, and anything but a scan request
-/// stops the turnaround at once: a late decision sends the scan response,
-/// never the request back (see [`late_scan_decisions`]).
+/// The scan request checks run within the interframe space, with an
+/// address resolution on the ECB for each private device of the filter
+/// accept list, up to four, of which only one fits on the 16 MHz Cortex-M0. So
+/// once the request's access address came, the radio points at the scan
+/// response, and anything but a scan request stops the turnaround at once: a
+/// late decision sends the scan response, never the request back (see
+/// [`late_scan_decisions`]).
 ///
 /// The advertisement starts from the TXEN task, at once, but what follows
 /// it, the reception and the scan response, starts from the turnaround,

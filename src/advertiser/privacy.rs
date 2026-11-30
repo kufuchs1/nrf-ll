@@ -5,8 +5,40 @@ use crate::{crypto, pdu::Peer};
 
 /// Entries of the filter accept list.
 pub const FILTER_LIST_SIZE: usize = 4;
-/// Peers in the resolving list.
-pub const RESOLVING_LIST_SIZE: usize = 2;
+/// Entries of the resolving list: eight peers and one entry more.
+///
+/// LE Read Resolving List Size reports them. Eight is the size Zephyr's
+/// controller has by default (`CONFIG_BT_CTLR_RL_SIZE`); the entry more is
+/// for the one with only our local key that a host such as `TrouBLE` lists
+/// ahead of its bonds (the zero public identity).
+///
+/// Addresses resolve in software, one AES block on the ECB per listed peer
+/// key. The block takes 6 us on the nRF52832, at most 7.2 us on the
+/// nRF52833, and 8.5 us typically and at most 17 us on the nRF51; with the
+/// CPU's part, some 400 instructions, an estimated 13 us per key on the
+/// nRF52 chips and up to 55 us on the nRF51's 16 MHz Cortex-M0.
+///
+/// The interframe space does not bound the size: the checks that run within
+/// it try only the keys of the peers that can pass, those of the filter
+/// accept list's devices ([`FILTER_LIST_SIZE`], four) for its filter policy
+/// and the target's alone for directed advertising
+/// (`ResolvingList::identity_among`). Four keys take about 55 us on the
+/// nRF52 chips, within the about 140 us from a scan request's END to the scan
+/// response's READY and the 245 us before an `AUX_CONNECT_RSP` on LE 2M
+/// ends, and up to 220 us on the nRF51, within the 330 us before an
+/// `AUX_CONNECT_RSP` on LE 1M ends. The nRF51's scan response leaves time for
+/// one key only, as before, and a later refusal cuts it short
+/// (`legacy::late_scan_decisions`).
+///
+/// The whole list is resolved only for the identity of the central that
+/// connected, after its request: within the 1.25 ms before the transmit
+/// window (2.5 ms after an `AUX_CONNECT_REQ`), less the 300 us by which the
+/// first event's setup wakes ahead. Eight keys, after the filter's four, take
+/// some 160 us on the nRF52 chips and at most 660 us on the nRF51. So memory
+/// sets the limit instead: each entry takes 40 bytes, in
+/// [`crate::link::Shared`] and in the link layer task's copy of the
+/// advertising.
+pub const RESOLVING_LIST_SIZE: usize = 9;
 
 /// The filter accept list.
 #[derive(Clone, Copy)]
@@ -148,13 +180,33 @@ impl ResolvingList {
     where
         Resolves: Fn([u8; 16], [u8; 6]) -> bool,
     {
+        self.identity_among(address, |_| true, resolves)
+    }
+
+    /// [`Self::identity`] among the listed peers whose identity `wanted`
+    /// takes: only their keys are tried. A check within the interframe space
+    /// resolves this way, with only the keys of the peers that can pass, so
+    /// that its time is bound by the filter accept list or the one target of
+    /// directed advertising, not by the resolving list (see
+    /// [`RESOLVING_LIST_SIZE`]). An address of a peer `wanted` refuses
+    /// resolves to none, which such a check refuses all the same.
+    pub(super) fn identity_among<Wanted, Resolves>(
+        &self,
+        address: Peer,
+        wanted: Wanted,
+        resolves: Resolves,
+    ) -> Option<Peer>
+    where
+        Wanted: Fn(Peer) -> bool,
+        Resolves: Fn([u8; 16], [u8; 6]) -> bool,
+    {
         if !address.random {
             return None;
         }
         self.entries
             .iter()
             .flatten()
-            .find(|entry| entry.irk != [0; 16] && resolves(entry.irk, address.address))
+            .find(|entry| entry.irk != [0; 16] && wanted(entry.peer) && resolves(entry.irk, address.address))
             .map(|entry| entry.peer)
     }
 

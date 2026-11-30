@@ -941,6 +941,36 @@ fn directed_advertising_from_a_private_address_targets_a_new_address_of_the_peer
     assert_eq!(draws.get(), 2, "no random bytes are needed");
 }
 
+/// With eight peers listed beside the local entry, directed advertising to
+/// each targets an address of that peer's key, and of no other peer's, and
+/// takes that peer's local key for our own address.
+#[cfg(feature = "directed-advertising")]
+#[test]
+fn directed_advertising_to_each_of_eight_peers_targets_an_address_of_its_key() {
+    use crate::crypto::resolves_with;
+
+    let shared = Shared::new();
+    let link = Link::new(&shared);
+    let peer = |index: u8| Peer::new([index, 1, 2, 3, 4, 5], false);
+    let irk = |index: u8| [0x10_u8.wrapping_add(index); 16];
+    let local = |index: u8| [0x40_u8.wrapping_add(index); 16];
+    assert_eq!(link.add_peer(Peer::new([0; 6], false), [0; 16], [0x5A; 16]), Ok(()));
+    for index in 0..8 {
+        assert_eq!(link.add_peer(peer(index), irk(index), local(index)), Ok(()));
+    }
+    assert_eq!(link.add_peer(peer(8), irk(8), local(8)), Err(Error::Full));
+    let fill = |bytes: &mut [u8]| bytes.fill(0x33);
+    for index in 0..8 {
+        let target = shared.directed_target_with((true, DIRECTED, peer(index)), fill, software);
+        assert!(target.random && resolves_with(irk(index), target.address, software));
+        for other in (0..8).filter(|&other| other != index) {
+            assert!(!resolves_with(irk(other), target.address, software), "peer {index}, {other}");
+        }
+        let key = shared.state.lock(|state| state.adv.resolving.local_key(peer(index), true));
+        assert_eq!(key, Some(local(index)));
+    }
+}
+
 #[test]
 fn a_listed_peer_added_again_keeps_its_entry_or_is_refused() {
     let shared = Shared::new();

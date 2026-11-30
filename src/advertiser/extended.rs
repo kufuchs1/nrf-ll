@@ -827,10 +827,13 @@ pub fn late_starts() -> u32 { LATE_STARTS.load(Ordering::Relaxed) }
 /// back. At its end the initiator goes into `answer`, which the radio is
 /// then pointed at, so it never reads a half-written answer: if it started
 /// sending before, the answer it sent may be the decoy, and the request is
-/// refused (see [`late_connect_decisions`]). The request's whole check, with an
-/// address resolution on the ECB for a private initiator, follows, and a
-/// refusal stops an answer under way: it has to end within
-/// [`decision_budget_us`] of the request, about 245 us on LE 2M. An
+/// refused (see [`late_connect_decisions`]). The request's whole check, with
+/// address resolutions on the ECB for a private initiator, follows: one with
+/// the target's key for directed advertising, and one for each private device
+/// of the filter accept list, up to four, for its filter policy (see
+/// [`super::privacy::RESOLVING_LIST_SIZE`]). A refusal stops an answer under
+/// way: it has to end within [`decision_budget_us`] of the request, about
+/// 245 us on LE 2M. An
 /// accepted request is answered also when its check ran past the answer's
 /// end.
 ///

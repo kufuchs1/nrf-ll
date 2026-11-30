@@ -164,14 +164,15 @@ impl Settings {
             // (`ull_filter_tgta_get`): Zephyr takes an initiator that is the
             // `TargetA` it sent when it resolves none (`isr_rx_tgta_check`
             // in `lll_adv_pdu.c`).
+            // Only the peer's key is tried (`ResolvingList::identity_among`).
             return central == self.peer
                 || central == self.target()
-                || self.resolve_with(central, resolves) == Some(self.peer);
+                || self.resolve_among(central, |identity| identity == self.peer, resolves).is_some();
         }
         self.kind.is_connectable()
             && (self.filter_policy & 0x02 == 0
                 || self.filter.contains(central)
-                || self.resolve_with(central, resolves).is_some_and(|identity| self.filter.contains(identity)))
+                || self.resolve_among(central, |identity| self.filter.contains(identity), resolves).is_some())
     }
 
     /// The defaults after a reset.
@@ -224,6 +225,18 @@ impl Settings {
     #[must_use = "the identity is only read"]
     #[inline]
     pub fn resolve(&self, peer: Peer) -> Option<Peer> { self.resolve_with(peer, crypto::resolves) }
+
+    /// [`Self::resolve`] among the listed peers whose identity `wanted`
+    /// takes, with only their keys, as the checks within the interframe space
+    /// resolve ([`ResolvingList::identity_among`]), and with `resolves`
+    /// deciding whether an address resolves with a key.
+    pub(crate) fn resolve_among<Wanted, Resolves>(&self, peer: Peer, wanted: Wanted, resolves: Resolves) -> Option<Peer>
+    where
+        Wanted: Fn(Peer) -> bool,
+        Resolves: Fn([u8; 16], [u8; 6]) -> bool,
+    {
+        self.resolution_enabled.then(|| self.resolving.identity_among(peer, wanted, resolves)).flatten()
+    }
 
     /// [`Self::resolve`], with `resolves` deciding whether an address
     /// resolves with a key.

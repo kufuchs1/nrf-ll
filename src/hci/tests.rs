@@ -28,6 +28,7 @@ use bt_hci::{
             LeLongTermKeyRequestReply,
             LeReadBufferSize,
             LeReadLocalSupportedFeatures,
+            LeReadResolvingListSize,
             LeRemoveDeviceFromResolvingList,
             LeSetAdvEnable,
             LeSetEventMask,
@@ -578,6 +579,23 @@ fn the_zero_identity_with_only_a_local_key_gives_advertising_a_private_address()
     };
     assert_eq!(link.advertise_with(&params, &[], &[], on_air), Ok(()));
     assert_eq!(used.get(), Some(local));
+}
+
+#[test]
+fn the_resolving_list_takes_the_local_entry_and_eight_peers_and_reports_its_size() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    let (status, size) = assert_some!(exec(&hci, &LeReadResolvingListSize::new()));
+    assert_eq!((status, size.first()), (SUCCESS, Some(&9)));
+    let local = [0x5A; 16];
+    let entry = LeAddDeviceToResolvingList::new(AddrKind::PUBLIC, BdAddr::new([0; 6]), [0; 16], local);
+    assert_eq!(status_of(&hci, &entry), Some(SUCCESS));
+    for index in 0..9_u8 {
+        let peer = BdAddr::new([index, 1, 2, 3, 4, 5]);
+        let add = LeAddDeviceToResolvingList::new(AddrKind::PUBLIC, peer, [index.wrapping_add(1); 16], local);
+        let expected = if index < 8 { SUCCESS } else { MEMORY_FULL };
+        assert_eq!(status_of(&hci, &add), Some(expected), "peer {index}");
+    }
 }
 
 #[cfg(not(feature = "extended-advertising"))]

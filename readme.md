@@ -226,7 +226,15 @@ The link layer's security does not depend on the host, and the transport keeps i
   keys keeps its entry and privacy mode; with other keys, or with another peer's identity resolving key, it is refused
   with Invalid HCI Command Parameters (0x12). Any public or static random identity is listed, the zero public address
   included, which TrouBLE lists with only the local key before any bond exists (Core, Vol 4, Part E, 7.8.38; as
-  Zephyr). Removing a peer the list does not hold answers Unknown Connection Identifier (0x02, 7.8.39).
+  Zephyr). Removing a peer the list does not hold answers Unknown Connection Identifier (0x02, 7.8.39). The list
+  holds that entry and eight peers, Zephyr's default size, and LE Read Resolving List Size reports 9; a tenth entry is
+  refused with Memory Capacity Exceeded (0x07). Addresses resolve in software, one AES block on the ECB per key, and
+  the checks within the interframe space try only the keys that can pass: those of the filter accept list's devices,
+  at most four, for its filter policy, and the target's alone for directed advertising. On the nRF52 chips four keys
+  take about 55 µs of the about 140 µs before a scan response starts; on the nRF51 one key fits there, and a later
+  refusal cuts the scan response short (`late_scan_decisions`). The whole list is resolved only for the identity in
+  the connection complete event, before the first connection event (`RESOLVING_LIST_SIZE` in
+  [`src/advertiser/privacy.rs`](src/advertiser/privacy.rs) has the figures).
 
 What stays the host's job: pairing, bonding and their policy. TrouBLE's security manager handles LE Secure
 Connections; limits on repeated pairing attempts, bond storage and the Service Changed and ATT timeouts are on the
@@ -334,8 +342,8 @@ ready allowance of 100 µs on LE 2M, a longer crystal debounce and transmit powe
 and S=2: the CCM's rate follows the radio's RATEBOOST through PPI channel 18, as in Zephyr.
 
 **nRF51.** A 16 MHz Cortex-M0 with 16 or 32 KB of RAM. No LE 2M, no data length extension and no fast ramp-up; the
-turnarounds use the radio's shortcuts, and `Radio::new` takes only `RADIO` and `RNG`. `link::Shared` takes 984 bytes,
-a `Connection` 1544 and the link layer task's future 2384 on thumbv6m ([`src/chip/nrf51.rs`](src/chip/nrf51.rs)).
+turnarounds use the radio's shortcuts, and `Radio::new` takes only `RADIO` and `RNG`. `link::Shared` takes 1264 bytes,
+a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chip/nrf51.rs`](src/chip/nrf51.rs)).
 
 ## Changes from nrf-ble
 
@@ -376,6 +384,10 @@ a `Connection` 1544 and the link layer task's future 2384 on thumbv6m ([`src/chi
 - A flash request while advertising is served at once, and the sleep goes on to the same advertising event, instead
   of waiting for the rest of the advertising interval, up to 10.24 s; the progress deadline is armed again after it.
   A request that was served leaves no wake behind that would cut the link layer's next sleep short.
+- The resolving list holds eight peers beside TrouBLE's entry with only the local key instead of one, so an
+  application with several bonds keeps resolving each of them; LE Read Resolving List Size reports 9. The checks
+  within the interframe space, of a scan request and of an `AUX_CONNECT_REQ`, try only the keys of the filter accept
+  list's devices, or of the directed advertising's target, instead of every key in the list.
 - A wait in thread mode, such as a synchronous RNG fill of the host or an ECB block, ends with `SEV`, so the thread
   executor still runs a task whose wake its `WFE` took, and a synchronous RNG fill arms the data-ready interrupt before
   every sleep instead of once, so a byte the link layer's asynchronous fill takes no longer stalls it.
