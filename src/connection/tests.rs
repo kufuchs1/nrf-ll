@@ -2902,6 +2902,23 @@ fn a_transmit_window_whose_radio_start_came_late_moves_to_the_next_event() {
 }
 
 #[test]
+fn an_event_of_the_central_s_packet_cleared_by_the_rearming_is_told_by_its_capture() {
+    let ours = At(10_000);
+    // Our answer's own access address came before its END: nothing erased.
+    assert!(!erased(ours, At(9_700), false));
+    // The central's access address came 190 us after our END, and its
+    // event is gone: the rearming erased it.
+    assert!(erased(ours, At(10_190), false));
+    // Its event still set: it came after the rearming, and is waited for.
+    assert!(!erased(ours, At(10_190), true));
+    // Unchanged capture, the END of our answer itself: nothing erased.
+    assert!(!erased(ours, ours, false));
+    // Across the wrap of the clock.
+    assert!(erased(At(0xFFFF_FF00), At(0x0000_0010), false));
+    assert!(!erased(At(0x0000_0010), At(0xFFFF_FF00), false));
+}
+
+#[test]
 fn an_answer_that_did_not_go_out_is_no_loss_of_the_path() {
     let shared = Shared::new();
     let mut link = connection();

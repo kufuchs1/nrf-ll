@@ -872,14 +872,24 @@ impl<'peripherals> Clock<'peripherals> {
     ///
     /// A compare written with a time the counter has passed fires only once
     /// the counter wraps, 71 minutes later, and the radio would never start.
-    /// So the counter is read after the compare is armed, as Zephyr's
-    /// `radio_tmr_start_us` captures the timer after setting its compare:
-    /// a start that is still ahead then fires, and one that is not is
-    /// reported as missed, also when the compare came between the two and
-    /// started the radio, which the caller then disables. Zephyr aborts an
-    /// event whose start passed in its prepare (`lll_preempt_calc`, then
-    /// `radio_disable` and `lll_isr_abort`); the callers here handle it as
-    /// that event's packet missed.
+    /// So the counter is read after the compare is armed: a start that is
+    /// still ahead then fires, and one that is not is reported as missed,
+    /// also when the compare came between the two and started the radio,
+    /// which the caller then disables.
+    ///
+    /// Zephyr's `radio_tmr_start_us` reads the timer back after setting its
+    /// compare in the same way, but finding the compare passed it moves it
+    /// later and tries again: it starts the radio as soon as it can, for a
+    /// start meant as "now". Here every start is a scheduled one, at a time
+    /// a later start no longer serves (an anchor's receive window, a packet
+    /// timed by its `AuxPtr`, an answer one interframe space after the
+    /// central's), so a start that passed is not moved: the callers handle
+    /// it as the packet missed. That is what Zephyr does with an event whose
+    /// prepare came too late, where it checks (`lll_preempt_calc` in the
+    /// prepare of `lll_peripheral.c` and `lll_adv.c`, built with
+    /// `CONFIG_BT_CTLR_XTAL_ADVANCED`): it aborts the event with
+    /// `radio_disable` and `lll_isr_abort`, and the ULL takes it as an event
+    /// without packets (`ull_conn_done`).
     fn start_at(&mut self, at: At, channel: usize) -> Option<Micros> {
         self.cancel_start();
         REGS.cc(CC_START).write_value(at.since(self.base).0);
@@ -935,8 +945,9 @@ impl<'peripherals> Clock<'peripherals> {
     pub(crate) fn wait_started(&mut self, at: At) -> bool {
         let ahead = at.ahead_of(self.now()).unwrap_or(Micros::ZERO);
         REGS.intenset().write(|w| w.set_compare(CC_START, true));
-        let started =
-            sleep::until_within(ahead.saturating_add(START_GRACE_US).0, || REGS.events_compare(CC_START).read() != 0);
+        let started = sleep::until_within(sleep::bound_ticks(ahead.saturating_add(START_GRACE_US).0), || {
+            REGS.events_compare(CC_START).read() != 0
+        });
         REGS.intenclr().write(|w| w.set_compare(CC_START, true));
         self.cancel_start();
         if !started {

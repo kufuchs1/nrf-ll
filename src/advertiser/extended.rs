@@ -27,14 +27,15 @@
 //! armed is skipped: a late primary costs that channel, while the others
 //! keep their times and their pointers stay right; a late auxiliary packet
 //! ends the event. So does a start whose compare does not come although it
-//! was ahead when armed, which `Clock::wait_started` gives up on, and a
-//! turnaround to the request's reception that does not come or was set
-//! after the `AUX_ADV_IND` ended. The counters count these, and the
-//! connection requests decided late: their answer's pointer came after the
-//! radio had started the answer, or their check ended after the answer did
-//! ([`decision_budget_us`]), or their answer's turnaround or start came too
-//! late. Every wait on a packet that hardware starts is bounded, so a start
-//! that does not come costs the packet, never the link layer.
+//! was ahead when armed, which `Clock::wait_started` gives up on. A listen
+//! for a request is given up when its turnaround does not come, or the one
+//! after it, to answer, is set only after a request ended. The counters
+//! count these as late starts, and the connection requests decided late:
+//! their answer's pointer came after the radio had started the answer, or
+//! their check ended after the answer did ([`decision_budget_us`]), or the
+//! answer to a request looked at did not start. Every wait on a packet that
+//! hardware starts is bounded, so a start that does not come costs the packet,
+//! never the link layer.
 
 use super::{Accepted, CHANNELS, LISTEN_US, Settings, Setup};
 use crate::{
@@ -795,10 +796,10 @@ pub(crate) fn event(
 /// answer under way within the budget, of a central the filter policy or the
 /// directed target refuses, is no timing failure and not counted. On LE
 /// Coded, whose answer is armed once the request ended, also those whose
-/// answer could not be armed in time. And those whose answer's turnaround
-/// was set only after the request had ended, or did not come, or whose
-/// answer's start on LE Coded did not come: no answer goes out, and the
-/// request is refused, as if lost.
+/// answer could not be armed in time. And those whose answer did not start:
+/// its turnaround, or on LE Coded its start, did not come. No answer goes
+/// out, and the request is refused, as if lost. A listen given up before any
+/// request was looked at counts in [`late_starts`] instead.
 #[inline]
 #[must_use = "the count is only read"]
 pub fn late_connect_decisions() -> u32 { LATE_CONNECT_DECISIONS.load(Ordering::Relaxed) }
@@ -808,8 +809,9 @@ pub fn late_connect_decisions() -> u32 { LATE_CONNECT_DECISIONS.load(Ordering::R
 /// Their TXEN was less than [`MIN_LEAD_US`] ahead when the radio was
 /// armed, or their start did not come: a primary, which costs its channel,
 /// or the auxiliary packet, which costs the event. And listens for a request
-/// after the auxiliary packet that the turnaround did not start, or that it
-/// started too late to answer.
+/// after the auxiliary packet given up before any request was looked at:
+/// the turnaround did not start them, or the turnaround after them, to
+/// answer or on LE Coded to none, was set only after a request ended.
 #[inline]
 #[must_use = "the count is only read"]
 pub fn late_starts() -> u32 { LATE_STARTS.load(Ordering::Relaxed) }
@@ -856,14 +858,11 @@ fn listen(
     // until the radio is disabled.
     unsafe { radio.set_buffer(buffer) }
     // The reception started; the answer follows a request's END, which must
-    // not have come before its turnaround was set.
-    if !radio.wait_switched() {
+    // not have come before its turnaround was set. Either failure gives the
+    // listen up before any request was looked at, as one that did not
+    // start, as in `listen_coded`.
+    if !radio.wait_switched() || !radio.set_turnaround_before_end(Turnaround::Transmit) {
         count(&LATE_STARTS);
-        radio.disable();
-        return None;
-    }
-    if !radio.set_turnaround_before_end(Turnaround::Transmit) {
-        count(&LATE_CONNECT_DECISIONS);
         radio.disable();
         return None;
     }
