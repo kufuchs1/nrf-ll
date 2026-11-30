@@ -2,9 +2,9 @@
 //! nRF51, on Embassy.
 //!
 //! The link layer drives the radio itself. A host reaches it through the
-//! typed API of [`link`], or through [`hci`], an in-process HCI transport
-//! for `bt-hci`'s `ExternalController`, which is how `TrouBLE`
-//! (`trouble-host`) runs on top of it.
+//! typed API of [`link`], or with the feature `hci` through the module
+//! `hci`, an in-process HCI transport for `bt-hci`'s `ExternalController`,
+//! which is how `TrouBLE` (`trouble-host`) runs on top of it.
 
 #![no_std]
 // Const trait implementations of the standard library, so that const
@@ -91,6 +91,7 @@ pub mod controller;
 /// Link encryption, and AES-128 on the ECB.
 pub mod crypto;
 /// The in-process HCI transport for `bt-hci` and `TrouBLE`.
+#[cfg(feature = "hci")]
 pub mod hci;
 /// Radio executor progress monitoring.
 pub mod health;

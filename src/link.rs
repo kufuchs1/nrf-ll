@@ -2,7 +2,8 @@
 //!
 //! A host talks to the link layer through this module, with Rust types and no
 //! serialised HCI: no command or event is encoded into bytes and parsed
-//! again. [`crate::hci`] builds the HCI controller on top of it.
+//! again. With the feature `hci`, the module `hci` builds the HCI controller
+//! on top of it.
 //!
 //! [`Shared`] is the one static the two sides share: the link layer task
 //! ([`crate::controller::run`]) runs in an interrupt executor and the host in
@@ -39,8 +40,8 @@
 //!   first encryption start, one more for each key refresh. Encrypted data can
 //!   reach the host before its [`Event::Encryption`], so a security check takes
 //!   the level from that generation and from the key the host handed over
-//!   itself, not from the order of the two. [`crate::hci`] puts the two into
-//!   the order of reception with it.
+//!   itself, not from the order of the two. The HCI transport (feature `hci`)
+//!   puts the two into the order of reception with it.
 //!
 //! The event queue holds [`EVENT_QUEUE`] events, as the thread executor may
 //! stall for seconds during a P-256 multiplication in software (about 3 s on
@@ -115,10 +116,10 @@ use crate::{
     pdu::{Llid, ParamCheck, Peer},
     rng,
 };
+#[cfg(feature = "hci")] use core::future::pending;
 #[cfg(feature = "extended-advertising")]
 use core::ops::{AsyncFnMut, ControlFlow};
 use core::{
-    future::pending,
     iter,
     mem,
     sync::atomic::{AtomicBool, AtomicI8, Ordering},
@@ -1796,8 +1797,8 @@ impl Shared {
     /// it counted no room for the central's data when it prepared that event,
     /// and counts it again then, instead of leaving every data PDU of the
     /// central in that event unacknowledged until the host happens to pass
-    /// something else. [`crate::hci`] takes fragments with
-    /// [`Link::try_acl`], so its reads wake the link layer as well.
+    /// something else. The HCI transport (feature `hci`) takes fragments with
+    /// `Link::try_acl`, so its reads wake the link layer as well.
     fn taken_acl_in(&self) {
         self.acl_taken.signal(());
         if self.acl_in.free_capacity() == 1 {
@@ -2210,6 +2211,7 @@ impl<'shared> Link<'shared> {
     /// transport reads its start, and the host is still owed both its
     /// connection complete and its disconnection complete events (Core,
     /// Vol 4, Part E, 7.7.65.1 and 7.7.65.10).
+    #[cfg(feature = "hci")]
     pub(crate) fn info_of(self, epoch: Epoch) -> Option<Info> {
         self.shared.state.lock(|state| state.started.filter(|info| info.epoch == epoch))
     }
@@ -2300,8 +2302,9 @@ impl<'shared> Link<'shared> {
 
     /// Waits until an event waits if `events`, a received fragment waits if
     /// `acl`, or the link layer took a fragment for the air, the central
-    /// acknowledged some or the link ended: what [`crate::hci`] reports
+    /// acknowledged some or the link ended: what the HCI transport reports
     /// next may have changed.
+    #[cfg(feature = "hci")]
     pub(crate) async fn output_changed(self, acl: bool, events: bool) {
         let fragment = async {
             if acl {
@@ -2762,10 +2765,12 @@ impl<'shared> Link<'shared> {
     }
 
     /// The data length new links start with: payload octets and time.
+    #[cfg(feature = "hci")]
     pub(crate) fn suggested_length(self) -> [u16; 2] { self.shared.state.lock(|state| state.suggested_length) }
 
     /// Takes the next received fragment, if one waits, as [`Self::try_next`]
     /// does for fragments: the link layer then counts it as read.
+    #[cfg(feature = "hci")]
     pub(crate) fn try_acl(self) -> Option<AclIn> {
         let received = self.shared.acl_in.try_receive().ok()?;
         self.shared.taken_acl_in();

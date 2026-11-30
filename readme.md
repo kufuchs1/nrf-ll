@@ -5,8 +5,10 @@ radio directly, without a SoftDevice or MPSL, and acts as a peripheral with one 
 ways:
 
 - through **HCI**, in process: [`hci::Hci`](src/hci.rs) implements `bt-hci`'s `Transport`, so `bt-hci`'s
-  `ExternalController` and [TrouBLE](https://github.com/embassy-rs/trouble) run on top of it unchanged;
-- through the **typed link API** of [`link`](src/link.rs), with Rust types instead of encoded commands and events.
+  `ExternalController` and [TrouBLE](https://github.com/embassy-rs/trouble) run on top of it unchanged (feature
+  `hci`, on by default);
+- through the **typed link API** of [`link`](src/link.rs), with Rust types instead of encoded commands and events;
+  a host that uses it alone builds without `hci`, and so without `bt-hci` and `embedded-io`.
 
 The link layer started as the controller half of [nrf-ble](https://github.com/kufuchs1/nrf-ble), which pairs it with a
 small host of its own. This crate keeps the link layer, drops that host and adds the HCI side, so any HCI host can
@@ -55,7 +57,8 @@ bt-hci = { git = "https://github.com/embassy-rs/bt-hci", branch = "main" }
 # ... and the rest of this crate's [patch.crates-io] section
 ```
 
-On the nRF52833 add `default-features = false, features = ["nrf52833", ...]`, on the nRF51 `["nrf51", ...]`.
+On the nRF52833 add `default-features = false, features = ["nrf52833", "hci", ...]`, on the nRF51 `["nrf51", "hci",
+...]` (`embassy-crypto` turns `hci` on as well).
 
 TrouBLE's `main` depends on `bt-hci` 0.11 from crates.io; the patch points it at `bt-hci`'s `main`, which this crate
 uses. `embassy-crypto` may exist only once in a binary (its manifest sets `links`), so its revision has to be the one
@@ -379,17 +382,18 @@ host side.
 
 ## Optional features
 
-Each is off by default:
+Each is off by default but `nrf52832` and `hci`:
 
 | Feature | What it adds |
 |---|---|
 | `nrf52832` (default), `nrf52833`, `nrf51` | The chip. Exactly one. |
+| `hci` (default) | The HCI transport (`hci::Hci`) and its dependencies `bt-hci` and `embedded-io`. |
 | `coded-phy` | LE Coded on links and extended advertising. nRF52833 only. |
 | `data-length` | Payloads of up to 251 octets. nRF52 chips only, about 1.5 KB more RAM. |
 | `extended-advertising` | Extended advertising instead of legacy advertising. |
 | `directed-advertising` | Directed advertising to a resolvable private address made with the peer's key. |
 | `event-timing` | `Link::next_connection_event`: when the link layer listens next, for input timed to the events. |
-| `embassy-crypto` | The hardware RNG as embassy-crypto's random number driver. |
+| `embassy-crypto` | The hardware RNG as embassy-crypto's random number driver. Turns on `hci`. |
 | `defmt` | Logs, and `defmt::Format` for the public types. |
 
 ## The chips

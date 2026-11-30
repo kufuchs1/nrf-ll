@@ -12,7 +12,7 @@ nrf52832 = ["nrf-ll/nrf52832", "embassy-nrf/nrf52832"]
 nrf52833 = ["nrf-ll/nrf52833", "embassy-nrf/nrf52833"]
 
 [dependencies]
-nrf-ll = { path = "../..", default-features = false, features = ["defmt", "embassy-crypto"] }
+nrf-ll = { path = "../..", default-features = false, features = ["defmt", "hci", "embassy-crypto"] }
 bt-hci = { git = "https://github.com/embassy-rs/bt-hci", branch = "main", features = ["defmt"] }
 trouble-host = { git = "https://github.com/embassy-rs/trouble", branch = "main", default-features = false, features = [
     "defmt",

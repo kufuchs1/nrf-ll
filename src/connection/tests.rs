@@ -10,11 +10,11 @@ mod fuzz;
 mod unknown;
 
 use super::{encryption::KeyLookup, *};
+#[cfg(feature = "hci")] use crate::hci::Hci;
 use crate::{
     channel::Hopping,
-    hci::Hci,
     link::{self, Epoch, Link, ParamRange},
-    pdu::{BUFFER_LEN, Peer},
+    pdu::BUFFER_LEN,
 };
 use alloc::{vec, vec::Vec};
 use core::{iter::from_fn, ops::RangeInclusive, pin::Pin};
@@ -2618,6 +2618,7 @@ const fn anchor_request() -> [u8; 24] {
 
 /// Polls the host's read of `hci` once: the code and first parameter octet
 /// of the event it reads, `None` if nothing waits.
+#[cfg(feature = "hci")]
 fn host_event(hci: &Hci<'_>) -> Option<(u8, u8)> {
     use bt_hci::{ControllerToHostPacket, transport::Transport as _};
     use core::{
@@ -2636,7 +2637,9 @@ fn host_event(hci: &Hci<'_>) -> Option<(u8, u8)> {
 /// A transport whose host unmasked the LE meta event with LE Connection
 /// Complete, and with `requests` LE Remote Connection Parameter Request,
 /// and knows of a link of the tests' parameters.
+#[cfg(feature = "hci")]
 fn host_with_link(shared: &Shared, requests: bool) -> Hci<'_> {
+    use crate::pdu::Peer;
     use bt_hci::{
         cmd::{controller_baseband::SetEventMask, le::LeSetEventMask},
         param::{EventMask, LeEventMask},
@@ -2708,6 +2711,7 @@ fn a_request_that_changes_a_parameter_goes_to_a_host_that_decides() {
     }
 }
 
+#[cfg(feature = "hci")]
 #[test]
 fn a_masked_host_has_only_changed_parameters_rejected() {
     for unmasked in [false, true] {

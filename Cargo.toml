@@ -9,7 +9,7 @@ keywords = ["bluetooth", "ble", "nrf", "embassy", "no-std"]
 categories = ["embedded", "hardware-support", "no-std"]
 
 [features]
-default = ["nrf52832"]
+default = ["nrf52832", "hci"]
 nrf52832 = ["embassy-nrf/nrf52832", "_nrf52"]
 nrf52833 = ["embassy-nrf/nrf52833", "_nrf52"]
 nrf51 = ["embassy-nrf/nrf51"]
@@ -20,17 +20,22 @@ _nrf52 = []
 # update procedure and extended advertising. It needs the chip feature
 # nrf52833.
 coded-phy = []
-defmt = ["dep:defmt", "embassy-time/defmt", "bt-hci/defmt"]
+defmt = ["dep:defmt", "embassy-time/defmt", "bt-hci?/defmt"]
 data-length = []
 event-timing = []
 directed-advertising = []
 extended-advertising = []
+# The in-process HCI transport for bt-hci's ExternalController, through
+# which TrouBLE runs on the link layer (the module `hci`). Without it the
+# crate is the link layer alone, for a host on `link::Link`, with neither
+# bt-hci nor embedded-io.
+hci = ["dep:bt-hci", "dep:embedded-io"]
 # Registers the hardware RNG as embassy-crypto's global random number
 # driver, which TrouBLE's security manager draws from.
-embassy-crypto = ["dep:embassy-crypto"]
+embassy-crypto = ["hci", "dep:embassy-crypto"]
 
 [dependencies]
-bt-hci = { git = "https://github.com/embassy-rs/bt-hci", branch = "main" }
+bt-hci = { git = "https://github.com/embassy-rs/bt-hci", branch = "main", optional = true }
 cortex-m = { git = "https://github.com/rust-embedded/cortex-m", branch = "main" }
 defmt = { git = "https://github.com/knurling-rs/defmt", branch = "main", version = "1", optional = true }
 embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", optional = true }
@@ -38,7 +43,7 @@ embassy-futures = { git = "https://github.com/embassy-rs/embassy", branch = "mai
 embassy-nrf = { git = "https://github.com/embassy-rs/embassy", branch = "main", features = ["unstable-pac"] }
 embassy-sync = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
 embassy-time = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
-embedded-io = "0.7"
+embedded-io = { version = "0.7", optional = true }
 
 [dev-dependencies]
 aes = { git = "https://github.com/RustCrypto/block-ciphers", branch = "master" }
