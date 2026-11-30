@@ -21,8 +21,9 @@
 //! - RADIO SHORTS: the shortcuts the nRF52832 lacks stay 0, as every write of
 //!   the register leaves them.
 //! - RADIO TIFS: ten bits, see [`set_tifs`].
-//! - CCM MODE: `DATARATE` has two bits, and [`ccm_mode`] writes 1M or 2M, and
-//!   with the feature `coded-phy` 125 kbit/s for a decryption on LE Coded.
+//! - CCM MODE: `DATARATE` has two bits, and [`ccm_mode`] writes 2M for an
+//!   encryption on every PHY; 1M, 2M or, with the feature `coded-phy`, 125
+//!   kbit/s for a decryption.
 //! - CCM `RATEOVERRIDE`: written only with the feature `coded-phy`, with 500
 //!   kbit/s before a decryption on LE Coded.
 //! - CCM `MAXPACKETSIZE` and `HEADERMASK`: never written, so they keep their
@@ -118,20 +119,29 @@ pub const ADV_MAXLEN: u8 = MAX_PAYLOAD;
 /// Busy-wait iterations for a decryption to finish after the packet end,
 /// about 250 us at 64 MHz.
 pub const DECRYPT_WAIT: u32 = 2000;
-/// Busy-wait iterations for sealing a PDU ahead of its event, whose key
-/// stream the CCM generates first: about 1 ms at 64 MHz, far above
-/// the time it takes.
-pub const SEAL_WAIT: u32 = 8000;
+/// Busy-wait iterations for sealing a PDU, whose key stream the CCM
+/// generates first: about 3 ms at 64 MHz and at least 8 cycles an iteration,
+/// against about 1.1 ms for the longest seal, 258 octets (header, 251
+/// octets of payload, MIC) at the 2 Mbit/s [`ccm_mode`] encrypts at, after
+/// the key stream.
+pub const SEAL_WAIT: u32 = 24_000;
 /// Whether host data queued while the crystal started for an event, after
 /// the sleep before it stopped listening for the host, is still prepared
 /// once TIMER0 restarted, within the [`crate::clock::SETUP_US`] before the
-/// radio's start: a preparation takes a few microseconds at 64 MHz, the
-/// radio's setup after it about as long.
+/// radio's start: a plain preparation takes a few microseconds at 64 MHz,
+/// the radio's setup after it about as long. A seal takes longer, the key
+/// stream and 4 us an octet at 2 Mbit/s ([`ccm_mode`]): about 190 us for 27
+/// octets of payload, about 1.1 ms for 251. One that runs past the radio's
+/// start makes the start late, which counts as a missed event, and the PDU
+/// goes out at the next.
 pub const PREPARE_AFTER_RESTART: bool = true;
 /// Whether the next PDU is prepared, and sealed, while our answer goes out,
-/// so that one connection event carries several PDUs of ours: a few
-/// microseconds at 64 MHz, well within our packet and the interframe space
-/// after it.
+/// so that one connection event carries several PDUs of ours. A plain
+/// preparation takes a few microseconds at 64 MHz, well within our packet
+/// and the interframe space after it. A seal takes as long as
+/// [`PREPARE_AFTER_RESTART`] says, which a long answer of ours covers; after
+/// a short one it can run past the turnaround to the central's next packet,
+/// which is then missed, and the prepared PDU goes out at the next event.
 pub const PREPARE_IN_EVENT: bool = true;
 /// Transmit power levels in dBm, lowest first: those of the chip built for
 /// ([`variant::LEVELS_DBM`]).
@@ -164,36 +174,41 @@ pub const SCRATCH_LEN: usize = 16_usize.strict_add(255);
 pub type RadioFix = fn(u32) -> (usize, u32, u32);
 
 /// Sets the CCM mode for a packet on `phy`, in the extended length mode.
+///
+/// An encryption, which runs ahead of the packet, runs at 2 Mbit/s, the
+/// fastest rate, on every PHY, as Zephyr's `radio_ccm_ext_tx_pkt_set` in
+/// `radio.c` does ("use fastest data rate as tx data needs to be prepared
+/// before radio Tx on any PHY"): the CCM runs in step with `DATARATE`, so on
+/// LE 1M a seal at 1 Mbit/s would take twice as long. A decryption runs on
+/// the fly at the rate of `phy`.
 #[cfg_attr(
     feature = "coded-phy",
     doc = "",
     doc = "On LE Coded a decryption runs at 125 kbit/s, and `RATEOVERRIDE` holds 500 kbit/s for the RATEBOOST of a \
-           packet sent with S=2 (`crate::crypto::PPI_RATE`), as Zephyr's `radio_ccm_ext_rx_pkt_set` sets them. An \
-           encryption, which runs ahead of the packet, runs at 2 Mbit/s, the fastest rate, as Zephyr's \
-           `radio_ccm_ext_tx_pkt_set` does on every PHY (\"use fastest data rate as tx data needs to be prepared \
-           before radio Tx on any PHY\")."
+           packet sent with S=2 (`crate::crypto::PPI_RATE`), as Zephyr's `radio_ccm_ext_rx_pkt_set` sets them."
 )]
 #[inline]
 pub fn ccm_mode(mode: CcmMode, phy: Phy) {
+    let rate = datarate(mode, phy);
     #[cfg(feature = "coded-phy")]
-    let rate_phy = if phy.is_coded() && mode == CcmMode::Encryption { Phy::M2 } else { phy };
-    #[cfg(not(feature = "coded-phy"))]
-    let rate_phy = phy;
-    #[cfg(feature = "coded-phy")]
-    if rate_phy.is_coded() {
+    if rate == Datarate::_125kbps {
         CCM.rateoverride().write(|w| w.set_rateoverride(Rateoverride::_500kbps));
     }
     CCM.mode().write(|w| {
         w.set_mode(mode);
-        w.set_datarate(datarate(rate_phy));
+        w.set_datarate(rate);
         w.set_length(Length::Extended);
     });
 }
 
-/// The CCM data rate matching `phy`, for decryption on the fly: on LE
-/// Coded the rate of S=8, which the coding indicator of each packet comes
+/// The CCM data rate for `mode` on `phy`, as [`ccm_mode`] explains: 2 Mbit/s
+/// for every encryption, the rate of `phy` for a decryption on the fly, on
+/// LE Coded that of S=8, which the coding indicator of each packet comes
 /// with.
-const fn datarate(phy: Phy) -> Datarate {
+const fn datarate(mode: CcmMode, phy: Phy) -> Datarate {
+    if matches!(mode, CcmMode::Encryption) {
+        return Datarate::_2mbit;
+    }
     match phy {
         Phy::M1 => Datarate::_1mbit,
         Phy::M2 => Datarate::_2mbit,

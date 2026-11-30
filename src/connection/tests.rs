@@ -299,7 +299,7 @@ fn security_notification_survives_host_queue_pressure() {
     link.encryption.phase = Phase::AwaitingStartResponse;
     link.handle_control(&[OP_START_ENC_RSP], true);
     link.process(&full);
-    assert_eq!(link.encryption_change, Some((0, true)));
+    assert_eq!(link.encryption_change, Some((0, true, false)));
     let available = Shared::new();
     link.process(&available);
     assert_eq!(link.encryption_change, None);
@@ -1727,7 +1727,7 @@ fn encryption_waits_without_rng_work_and_builds_the_prefetched_response() {
     link.handle_control(&request, false);
     assert!(matches!(link.encryption.phase, Phase::AwaitingEntropy(_)));
     for _ in 0_i32..5_i32 {
-        link.drive_encryption(&shared, &prefetch);
+        link.drive_encryption(At(0), &shared, &prefetch);
         assert!(link.queue.is_empty());
         assert_eq!(link.abort, None);
     }
@@ -1735,7 +1735,7 @@ fn encryption_waits_without_rng_work_and_builds_the_prefetched_response() {
     assert_eq!(link.receive(Llid::Continuation.bits(), 0, true, 200, &shared), Some(true));
     let mut worker = pin!(prefetch.run_with(async |bytes: &mut [u8]| bytes.fill(0x22)));
     assert!(worker.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert!(
         matches!(link.encryption.phase, Phase::AwaitingKey(lookup, _) if lookup == KeyLookup { ediv: [0x11; 2], rand: [0x11; 8] })
     );
@@ -1770,7 +1770,7 @@ fn encryption_refresh_consumes_a_different_prefetched_block() {
     request[0] = OP_ENC_REQ;
     assert!(worker.as_mut().poll(&mut context).is_pending());
     link.handle_control(&request, false);
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert_eq!(&assert_some!(link.queue.front()).data[1..13], &[1; 12]);
     assert!(worker.as_mut().poll(&mut context).is_pending());
     // Model the encrypted link after its pause handshake completed.
@@ -1778,7 +1778,7 @@ fn encryption_refresh_consumes_a_different_prefetched_block() {
     link.queue.clear();
     link.handle_control(&request, false);
     assert!(link.encryption.procedure == Procedure::Refresh);
-    link.drive_encryption(&shared, &prefetch);
+    link.drive_encryption(At(0), &shared, &prefetch);
     assert_eq!(&assert_some!(link.queue.front()).data[1..13], &[2; 12]);
     assert_eq!(&link.encryption.iv[4..], &[2; 4]);
     assert!(prefetch.take().is_none());
@@ -1798,6 +1798,93 @@ fn entropy_wait_preserves_response_deadline_and_accepts_termination() {
     link.handle_control(&[OP_TERMINATE_IND, 0x13], false);
     assert!(matches!(link.ended(At(101)), Some(Ended::Terminated(0x13))));
     assert!(link.queue.is_empty());
+}
+
+#[test]
+fn a_key_refresh_without_a_key_ends_the_link_with_its_termination() {
+    let lookup = KeyLookup { ediv: [0x34, 0x12], rand: [3; 8] };
+    for acknowledged in [false, true] {
+        let shared = Shared::new();
+        shared.set_connected(true);
+        let prefetch = Prefetch::new();
+        let mut link = connection();
+        link.establishment_deadline = None;
+        link.encryption.procedure = Procedure::Refresh;
+        link.encryption.phase = Phase::AwaitingKey(lookup, false);
+        link.drive_host(At(10), &shared, &prefetch);
+        assert_eq!(shared.take_event(), Some(Event::LtkRequest { ediv: 0x1234, rand: [3; 8] }));
+        assert_eq!(Link::new(&shared).ltk_reply(Epoch::for_test(1), None), Ok(()));
+        link.drive_host(At(20), &shared, &prefetch);
+        // The ACL Termination procedure, not a silent end: the link stays
+        // paused, and the termination goes out plain, as the central reads
+        // it, once.
+        assert_eq!(link.abort, None);
+        assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
+        assert!(link.terminate == Some((ERROR_KEY_MISSING, Termination::Queued)));
+        assert!(link.ended(At(30)).is_none());
+        // A disconnection the host asks for now changes nothing.
+        assert_eq!(Link::new(&shared).disconnect(Epoch::for_test(1), 0x13), Ok(()));
+        link.drive_host(At(30), &shared, &prefetch);
+        assert_eq!(send_queue(&mut link, &shared), vec![(OP_TERMINATE_IND, false)]);
+        assert_eq!(link.current().plain.0.get(DATA_HEADER_LEN.strict_add(1)), Some(&ERROR_KEY_MISSING));
+        assert!(link.tx_kind == TxKind::Terminate);
+        assert_eq!(queued(&shared), 0);
+        // Acknowledged or not, the host learns of it by its error code, not
+        // as terminated by the local host.
+        let deadline = assert_some!(link.terminate_deadline);
+        let end = if acknowledged {
+            link.acknowledge(NESN, &shared);
+            At(40)
+        } else {
+            assert!(link.ended(deadline.before(Micros(1))).is_none());
+            deadline
+        };
+        assert!(matches!(link.ended(end), Some(Ended::Error(ERROR_KEY_MISSING))));
+    }
+}
+
+#[test]
+fn a_retained_encryption_change_goes_out_before_the_next_key_request() {
+    let shared = Shared::new();
+    shared.set_connected(true);
+    let prefetch = Prefetch::new();
+    fill(&shared);
+    // The first start completes while the host reads no events.
+    let mut link = connection();
+    link.encryption.phase = Phase::AwaitingStartResponse;
+    link.handle_control(&[OP_START_ENC_RSP], true);
+    link.process(&shared);
+    assert_eq!(link.encryption_change, Some((0, true, false)));
+    // The central pauses and refreshes the key, and the host makes room.
+    link.encryption.phase = Phase::Paused;
+    let mut request = [0x11; 23];
+    request[0] = OP_ENC_REQ;
+    link.handle_control(&request, false);
+    assert!(link.encryption.procedure == Procedure::Refresh);
+    let lookup = KeyLookup { ediv: [0x11; 2], rand: [0x11; 8] };
+    link.encryption.phase = Phase::AwaitingKey(lookup, false);
+    assert_eq!(shared.take_event(), Some(Event::PayloadTimeout));
+    // The room is not the key request's while the outcome waits.
+    link.drive_encryption(At(0), &shared, &prefetch);
+    assert!(link.encryption.phase == Phase::AwaitingKey(lookup, false));
+    assert!(from_fn(|| shared.take_event()).all(|event| event == Event::PayloadTimeout));
+    // The first start goes out as such, and the refresh goes on.
+    link.process(&shared);
+    assert_eq!(link.encryption_change, None);
+    assert!(link.encryption.procedure == Procedure::Refresh);
+    link.drive_encryption(At(1), &shared, &prefetch);
+    assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
+    // The host's key, as `drive_encryption` takes it, without the ECB.
+    link.encryption.phase = Phase::AwaitingStartResponse;
+    link.handle_control(&[OP_START_ENC_RSP], true);
+    assert_eq!(link.encryption_change, Some((0, true, true)));
+    link.process(&shared);
+    let events: Vec<Event> = from_fn(|| shared.take_event()).collect();
+    assert_eq!(events, vec![
+        Event::Encryption { on: true, refresh: false, status: 0 },
+        Event::LtkRequest { ediv: 0x1111, rand: [0x11; 8] },
+        Event::Encryption { on: true, refresh: true, status: 0 },
+    ]);
 }
 
 #[test]
@@ -2810,7 +2897,7 @@ fn encrypted_data_is_marked_before_the_host_learns_of_the_encryption() {
     link.handle_control(&[OP_START_ENC_RSP], true);
     link.process(&full);
     // The encryption change waits for room; data arrives meanwhile.
-    assert_eq!(link.encryption_change, Some((0, true)));
+    assert_eq!(link.encryption_change, Some((0, true, false)));
     let mut rx = PacketBuffer::ZERO;
     rx.0[0] = Llid::Start.bits();
     rx.0[1] = 5;

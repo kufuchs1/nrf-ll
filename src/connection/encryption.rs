@@ -178,12 +178,14 @@ impl Encryption {
     /// configurations of both ways with the IV, and both packet counters from
     /// zero. Returns false if the AES failed.
     pub(super) fn set_key(&mut self, ltk: &mut [u8; 16]) -> bool {
-        let session = crypto::session_key(*ltk, self.skd);
+        let mut session = crypto::session_key(*ltk, self.skd);
         crypto::wipe(ltk);
-        let Some(mut key) = session else { return false };
-        self.rx_config = crypto::config(key, self.iv, true);
-        self.tx_config = crypto::config(key, self.iv, false);
-        crypto::wipe(&mut key);
+        // Borrowed, not copied out of the option: the one named copy of the
+        // session key is the one wiped below.
+        let Some(key) = session.as_mut() else { return false };
+        self.rx_config = crypto::config(*key, self.iv, true);
+        self.tx_config = crypto::config(*key, self.iv, false);
+        crypto::wipe(key);
         self.rx_counter = 0;
         self.tx_counter = 0;
         true

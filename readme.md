@@ -161,7 +161,9 @@ The link layer's security does not depend on the host, and the transport keeps i
   answers a procedure this side started and that still waits (feature exchange, PHY, data length, connection
   parameters, ping) ends that procedure with Unsupported Remote Feature (0x1A). During a key refresh it counts only
   when it arrives encrypted, so an unauthenticated packet cannot switch off LE 2M or data length for the rest of the
-  link.
+  link. A host without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing, 0x06), and the link goes on
+  unencrypted; after a pause the link layer ends the link with `LL_TERMINATE_IND` and 0x06 instead (5.1.3.1), which
+  the host learns from Disconnection Complete with that reason.
 - **Keys.** The long term key of LE Long Term Key Request Reply goes to the link layer, which overwrites it once the
   session key is derived, or when the link ends. The session key, IVs and CCM state are overwritten when the link
   ends, the resolving list's identity resolving keys when the host removes them or on a reset. The transport overwrites

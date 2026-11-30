@@ -386,13 +386,15 @@ fn ecb(data: &mut [u8; 48]) -> bool {
 }
 
 /// Formats the Nordic ECB transaction and rejects failed hardware results.
-fn derive_session_key<Encrypt>(ltk: [u8; 16], skd: [u8; 16], encrypt: Encrypt) -> Option<[u8; 16]>
+fn derive_session_key<Encrypt>(mut ltk: [u8; 16], skd: [u8; 16], encrypt: Encrypt) -> Option<[u8; 16]>
 where
     Encrypt: FnOnce(&mut [u8; 48]) -> bool,
 {
     // The ECB takes both most significant octet first.
     let mut data: [u8; 48] = [0; 48];
     data[..16].copy_from_slice(&u128::from_le_bytes(ltk).to_be_bytes());
+    // The argument's copy of the key; `skd` crossed the air in clear.
+    wipe(&mut ltk);
     data[16..32].copy_from_slice(&u128::from_le_bytes(skd).to_be_bytes());
     let completed = encrypt(&mut data);
     let key = completed.then(|| {

@@ -418,7 +418,18 @@ enum Side {
     Peripheral,
 }
 
-/// How far the termination the host asked for got.
+/// Who started a termination of this side.
+#[derive(Clone, Copy)]
+enum Initiator {
+    /// The host, with HCI Disconnect: the link ends as terminated by the
+    /// local host.
+    Host,
+    /// The link layer itself: the link ends with the termination's error
+    /// code.
+    LinkLayer,
+}
+
+/// How far the termination of this side got.
 #[derive(Clone, Copy, Eq)]
 #[derive_const(PartialEq)]
 enum Termination {
@@ -846,8 +857,11 @@ pub struct Connection {
     drift_max:              (i32, Micros),
     /// Link encryption.
     encryption:             Encryption,
-    /// Security notification retained until the host event queue has room.
-    encryption_change:      Option<(u8, bool)>,
+    /// Outcome of an encryption procedure retained until the host event
+    /// queue has room: its status, whether the link is encrypted, and
+    /// whether it refreshed the key. It is taken with the procedure it ends,
+    /// so a later procedure cannot change how it is reported.
+    encryption_change:      Option<(u8, bool, bool)>,
     /// Deadline for accepting the first packet of a new connection.
     establishment_deadline: Option<At>,
     /// Air time of another exchange after an answer, at the current
@@ -976,8 +990,11 @@ pub struct Connection {
     slots:                  (TxSlot, TxSlot),
     /// Counters.
     stats:                  Stats,
-    /// Termination requested by the host, and how far it got.
+    /// Termination requested by the host or started by the link layer
+    /// ([`Self::terminate_by`]), and how far it got.
     terminate:              Option<(u8, Termination)>,
+    /// Who started `terminate`.
+    terminate_by:           Initiator = Initiator::Host,
     /// Local termination cannot be prolonged by incoming keepalive packets.
     terminate_deadline:     Option<At> = None,
     /// Termination received from the central.
@@ -1539,7 +1556,7 @@ impl Connection {
 
     /// Advances the encryption start procedure with the host's answer.
     #[inline(never)]
-    fn drive_encryption(&mut self, shared: &Shared, entropy: &Prefetch) {
+    fn drive_encryption(&mut self, now: At, shared: &Shared, entropy: &Prefetch) {
         if let Phase::AwaitingEntropy(lookup) = self.encryption.phase {
             let Some(material) = entropy.take() else { return };
             let response = self.encryption.respond(lookup, &material);
@@ -1547,7 +1564,12 @@ impl Connection {
         }
         let Phase::AwaitingKey(lookup, requested) = self.encryption.phase else { return };
         if !requested {
-            if shared.request_ltk(lookup.rand, lookup.ediv) {
+            // The outcome of the previous procedure goes to the host first.
+            // This one cannot complete without the key, so it cannot replace
+            // that outcome either; Zephyr queues a notification of its own for
+            // each (`rp_enc_ntf` in `ull_llcp_enc.c`). The procedure timeout
+            // still bounds the wait.
+            if self.encryption_change.is_none() && shared.request_ltk(lookup.rand, lookup.ediv) {
                 self.encryption.phase = Phase::AwaitingKey(lookup, true);
             }
             return;
@@ -1566,14 +1588,26 @@ impl Connection {
                 self.encryption.phase = Phase::Starting;
             },
             Some(&mut LtkAnswer::Missing) if self.encryption.procedure == Procedure::Refresh => {
-                // The link stays paused without a key: end it.
-                self.abort = Some(ERROR_KEY_MISSING);
+                // The link stays paused without a key: the ACL Termination
+                // procedure ends it with PIN or Key Missing (Core, Vol 6,
+                // Part B, 5.1.3.1). The phase stays as it is: the central
+                // reads our PDUs plain in it, takes nothing but its own
+                // termination, and no data goes out. Zephyr rejects with
+                // `LL_REJECT_IND` and goes on unencrypted instead
+                // (`rp_enc_send_reject_ind` in `ull_llcp_enc.c`), which the
+                // specification does not allow after a pause.
+                if self.terminate.is_none() {
+                    self.enqueue(Llid::Control, &[OP_TERMINATE_IND, ERROR_KEY_MISSING]);
+                    self.terminate = Some((ERROR_KEY_MISSING, Termination::Queued));
+                    self.terminate_by = Initiator::LinkLayer;
+                    self.terminate_deadline = Some(now.after(self.timeout));
+                }
             },
             Some(&mut LtkAnswer::Missing) => {
                 self.enqueue(Llid::Control, &[OP_REJECT_IND, ERROR_KEY_MISSING]);
                 self.encryption.phase = Phase::Plain;
                 self.procedure_deadline = None;
-                self.encryption_change = Some((ERROR_KEY_MISSING, false));
+                self.encryption_change = Some((ERROR_KEY_MISSING, false, false));
             },
             None => {},
         }
@@ -1600,7 +1634,7 @@ impl Connection {
         if self.hold_until.is_some_and(|until| until.reached_by(now)) {
             self.hold_until = None;
         }
-        self.drive_encryption(shared, entropy);
+        self.drive_encryption(now, shared, entropy);
         self.drive_remote_request(now, shared);
         self.drive_length(shared);
         shared.set_rssi(for_phy_mut(&mut self.power, self.tx_phy).average_dbm());
@@ -1728,7 +1762,15 @@ impl Connection {
             && (progress == Termination::Acknowledged
                 || self.terminate_deadline.is_some_and(const |deadline| deadline.reached_by(now)))
         {
-            return Some(Ended::Local(reason));
+            // The host learns of a termination of the link layer's own by its
+            // error code, and of its own as terminated by the local host, as
+            // Zephyr sets `reason_final` in `ull_llcp_common.c`
+            // (`lp_comm_terminate_invalid_pdu`, and `lp_comm_complete` for
+            // `PROC_TERMINATE`).
+            return Some(match self.terminate_by {
+                Initiator::Host => Ended::Local(reason),
+                Initiator::LinkLayer => Ended::Error(reason),
+            });
         }
         if let Some(reason) = self.terminated {
             return Some(Ended::Terminated(reason));
@@ -2030,8 +2072,7 @@ impl Connection {
         // may wait for it at the host (`crate::hci` holds such data until
         // the event announces the key), and the link's end waits until the
         // host read all data.
-        if let Some((status, enabled)) = self.encryption_change.take() {
-            let refresh = self.encryption.procedure == Procedure::Refresh;
+        if let Some((status, enabled, refresh)) = self.encryption_change.take() {
             let event = Event::Encryption { on: enabled, refresh, status };
             if matches!(select(shared.push_event(event), shared.reset_requested()).await, Either::Second(())) {
                 return false;
@@ -2188,7 +2229,7 @@ impl Connection {
                 self.procedure_deadline = None;
                 self.payload_timer = Some((self.last_valid, false));
                 self.enqueue(Llid::Control, &[OP_START_ENC_RSP]);
-                self.encryption_change = Some((0, true));
+                self.encryption_change = Some((0, true, self.encryption.procedure == Procedure::Refresh));
                 // Data the central sends from now on is under the new key:
                 // a control PDU closes the event, so none comes before this.
                 self.key_generation = self.key_generation.wrapping_add(1);
@@ -2944,12 +2985,10 @@ impl Connection {
             }
             crypto::wipe(&mut packet.bytes);
         }
-        if let Some((status, enabled)) = self.encryption_change {
-            let refresh = self.encryption.procedure == Procedure::Refresh;
+        if let Some((status, enabled, refresh)) = self.encryption_change {
             let event = Event::Encryption { on: enabled, refresh, status };
             if shared.try_push_event(event) {
                 self.encryption_change = None;
-                self.encryption.procedure = Procedure::First;
             }
         }
         self.report_parameters(shared);

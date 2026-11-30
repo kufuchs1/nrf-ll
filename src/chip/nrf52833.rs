@@ -288,11 +288,27 @@ mod tests {
     #[test]
     fn the_ccm_decrypts_le_coded_at_the_rate_of_s8() {
         use super::super::datarate;
-        use embassy_nrf::pac::ccm::vals::Datarate;
-        assert!(datarate(Phy::CodedS8) == Datarate::_125kbps);
-        assert!(datarate(Phy::CodedS2) == Datarate::_125kbps);
-        assert!(datarate(Phy::M1) == Datarate::_1mbit);
-        assert!(datarate(Phy::M2) == Datarate::_2mbit);
+        use embassy_nrf::pac::ccm::vals::{Datarate, Mode};
+        assert!(datarate(Mode::Decryption, Phy::CodedS8) == Datarate::_125kbps);
+        assert!(datarate(Mode::Decryption, Phy::CodedS2) == Datarate::_125kbps);
+        assert!(datarate(Mode::Decryption, Phy::M1) == Datarate::_1mbit);
+        assert!(datarate(Mode::Decryption, Phy::M2) == Datarate::_2mbit);
+    }
+
+    /// An encryption runs ahead of the packet at the fastest rate on every
+    /// PHY, as in Zephyr's `radio_ccm_ext_tx_pkt_set`; a decryption at the
+    /// rate of the packet.
+    #[test]
+    fn the_ccm_seals_at_2_mbit_on_every_phy() {
+        use super::super::datarate;
+        use embassy_nrf::pac::ccm::vals::{Datarate, Mode};
+        assert!(datarate(Mode::Encryption, Phy::M1) == Datarate::_2mbit);
+        assert!(datarate(Mode::Encryption, Phy::M2) == Datarate::_2mbit);
+        assert!(datarate(Mode::Decryption, Phy::M1) == Datarate::_1mbit);
+        #[cfg(feature = "coded-phy")]
+        assert!(datarate(Mode::Encryption, Phy::CodedS8) == Datarate::_2mbit);
+        #[cfg(feature = "coded-phy")]
+        assert!(datarate(Mode::Encryption, Phy::CodedS2) == Datarate::_2mbit);
     }
 
     #[test]
