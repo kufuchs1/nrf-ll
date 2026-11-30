@@ -1,1 +1,262 @@
 # nrf-ll
+
+A Bluetooth LE link layer for the nRF52832, the nRF52833 and the nRF51, written in Rust on Embassy. It drives the
+radio directly, without a SoftDevice or MPSL, and acts as a peripheral with one link. A host reaches it in one of two
+ways:
+
+- through **HCI**, in process: [`hci::Hci`](src/hci.rs) implements `bt-hci`'s `Transport`, so `bt-hci`'s
+  `ExternalController` and [TrouBLE](https://github.com/embassy-rs/trouble) run on top of it unchanged;
+- through the **typed link API** of [`link`](src/link.rs), with Rust types instead of encoded commands and events.
+
+The link layer started as the controller half of [nrf-ble](https://github.com/kufuchs1/nrf-ble), which pairs it with a
+small host of its own. This crate keeps the link layer, drops that host and adds the HCI side, so any HCI host can
+handle GATT, pairing and bonding.
+
+## Status
+
+Be clear about what has run where:
+
+- **On hardware:** the link layer, driven by nrf-ble's host, on the nRF52832 (extended and directed advertising on
+  LE 2M, pairing and reconnection with encryption) and on the nRF51. The code here is that link layer with the fixes
+  listed under [Changes from nrf-ble](#changes-from-nrf-ble), which have not run on a board yet.
+- **Host tests only:** the HCI transport and TrouBLE on top of it. The transport is tested command by command and
+  event by event with `bt-hci`'s own types, and a complete TrouBLE peripheral with LE Secure Connections builds and
+  links against it ([`examples/trouble-peripheral`](examples/trouble-peripheral)). It has not run on a board yet.
+- **Builds and host tests, never on a chip:** the nRF52833, and LE Coded on it (the feature `coded-phy`).
+
+The first things to watch on a board are listed under [Bring-up](#bring-up).
+
+## Running TrouBLE on it
+
+```toml
+[dependencies]
+nrf-ll = { git = "https://github.com/kufuchs1/nrf-ll", branch = "main", features = ["embassy-crypto"] }
+bt-hci = { git = "https://github.com/embassy-rs/bt-hci", branch = "main" }
+trouble-host = { git = "https://github.com/embassy-rs/trouble", branch = "main", default-features = false,
+    features = ["derive", "gatt", "peripheral", "security", "default-packet-pool"] }
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git",
+    rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c",
+    features = ["embassy-crypto-aes128-ecb", "embassy-crypto-aes128-cmac", "embassy-crypto-p256-ecdh"] }
+
+[patch.crates-io]
+bt-hci = { git = "https://github.com/embassy-rs/bt-hci", branch = "main" }
+# ... and the rest of this crate's [patch.crates-io] section
+```
+
+On the nRF52833 add `default-features = false, features = ["nrf52833", ...]`, on the nRF51 `["nrf51", ...]`.
+
+TrouBLE's `main` depends on `bt-hci` 0.11 from crates.io; the patch points it at `bt-hci`'s `main`, which this crate
+uses. `embassy-crypto` may exist only once in a binary (its manifest sets `links`), so its revision has to be the one
+TrouBLE's `main` names; this crate's feature `embassy-crypto` uses that same revision. Patches apply only to the
+workspace being built, so a firmware copies the `[patch.crates-io]` section of [`Cargo.toml`](Cargo.toml).
+
+The firmware creates the shared state, the radio and the clock, runs the link layer in an interrupt executor and hands
+the transport to TrouBLE:
+
+```rust
+use bt_hci::controller::ExternalController;
+use nrf_ll::{clock::{self, Clock}, hci::Hci, link::Shared, radio::{self, Radio}};
+
+static SHARED: Shared = Shared::new();
+static LINK_LAYER: InterruptExecutor = InterruptExecutor::new();
+
+#[embassy_executor::task]
+async fn link_layer(mut radio: Radio<'static>, mut clock: Clock<'static>) -> ! {
+    nrf_ll::controller::run::<false>(&mut radio, &mut clock, &SHARED).await
+}
+
+// in main, after embassy_nrf::init():
+let clock_ppi = clock::Ppi::new(p.PPI_CH0, p.PPI_CH1, p.PPI_CH20, p.PPI_CH21, p.PPI_CH26, p.PPI_CH27, p.PPI_GROUP1);
+let clock = Clock::new(p.TIMER0, p.RTC0, clock_ppi);
+let radio = Radio::new(p.RADIO, p.TIMER1, radio::Ppi::new(p.PPI_CH4, p.PPI_CH5, p.PPI_CH25), p.RNG);
+// RNG interrupt -> nrf_ll::rng::on_interrupt(); the link layer's executor above everything else.
+LINK_LAYER.start(irq::EGU0_SWI0).spawn(link_layer(radio, clock).unwrap());
+
+let controller: ExternalController<Hci<'static>, 4> = ExternalController::new(Hci::new(&SHARED));
+let stack = trouble_host::new(controller, &mut resources).set_random_address(address).build();
+```
+
+The example in [`examples/trouble-peripheral`](examples/trouble-peripheral) is the complete firmware: a battery
+service whose value needs an encrypted link, Just Works pairing and a notification every two seconds. Build it with
+`cargo build --release` in its directory (`--no-default-features --features nrf52833` for the nRF52833).
+
+### Interrupts and peripherals
+
+- Run the link layer in an interrupt executor above every other task: it answers the central within the 150 µs
+  interframe space. `EGU0_SWI0` at `P1` works on the nRF52 chips; on the nRF51 use `SWI0`, and keep in mind that its
+  Cortex-M0 has two priority bits, so `P2` and `P3` are the same level there.
+- Bind the `RNG` interrupt to `nrf_ll::rng::on_interrupt` and enable it. Keep `RADIO`, `TIMER0`, `TIMER1` and `ECB`
+  disabled in the NVIC: the link layer sleeps on their events with `WFE` and polls the ECB.
+- The link layer owns `RADIO`, `TIMER0`, `TIMER1` (nRF52), `RTC0`, `RNG`, the CCM and the ECB, the programmable PPI
+  channels 0, 1, 3, 4 and 5 (18 with `coded-phy`, 9 and 11 on the nRF51), the fixed channels 20, 21, 25, 26 and 27,
+  and the channel groups 0 and 1. It takes Embassy's tokens where they exist; `nrf_ll::PPI_CHANNELS` and
+  `nrf_ll::PPI_GROUPS` hold the masks for a const assert against the firmware's own channels. Use `time-driver-rtc1`
+  for Embassy's clock.
+- Start the 32.768 kHz crystal through Embassy's `lfclk_source`, or run `clock::calibrate_rc` with the RC
+  oscillator (the link layer then counts on 500 ppm). On the nRF51, set the crystals with `Clock::with_config` and keep
+  Embassy's `hfclk_source` internal.
+
+## The HCI transport
+
+`Hci` is a controller with one peripheral link. It speaks HCI in its wire form (Core, Vol 4, Part E), so the host side
+is ordinary `bt-hci`, and turns each command into a call of the link API.
+
+| Area | Commands |
+|---|---|
+| Controller | Reset, Set Event Mask, Set Event Mask Page 2, Read Local Version Information, Read Local Supported Commands, Read Local Supported Features, Read `BD_ADDR`, Set Controller To Host Flow Control (off only), Host Buffer Size, Host Number Of Completed Packets |
+| Link | Disconnect, Read Remote Version Information, Read RSSI, Read and Write Authenticated Payload Timeout |
+| LE controller | LE Set Event Mask, LE Read Buffer Size (v1 and v2), LE Read Local Supported Features, LE Set Random Address, LE Rand, LE Encrypt |
+| Advertising | Legacy: LE Set Advertising Parameters, Data, Scan Response Data, Enable, LE Read Advertising Physical Channel Tx Power. With `extended-advertising`: LE Set Advertising Set Random Address, LE Set Extended Advertising Parameters (v1), Data, Scan Response Data, Enable, LE Read Maximum Advertising Data Length, LE Read Number of Supported Advertising Sets, LE Remove and Clear Advertising Sets |
+| Filter and privacy | LE Read Filter Accept List Size, LE Clear, Add and Remove Filter Accept List, LE Add, Remove and Clear Resolving List, LE Read Resolving List Size, LE Set Address Resolution Enable, LE Set Resolvable Private Address Timeout, LE Set Privacy Mode |
+| Connection | LE Connection Update, LE Read Remote Features, LE Remote Connection Parameter Request Reply and Negative Reply, LE Set Data Length, LE Read and Write Suggested Default Data Length, LE Read Maximum Data Length, LE Read PHY, LE Set Default PHY, LE Set PHY |
+| Security | LE Long Term Key Request Reply and Negative Reply |
+
+Everything else, the central and observer roles among it, gets Unknown HCI Command (0x01), as from a controller built
+without them, and Read Local Supported Commands lists exactly the table above.
+
+Events: Disconnection Complete, Encryption Change (v1, or v2 once unmasked), Encryption Key Refresh Complete, Read
+Remote Version Information Complete, Number Of Completed Packets, Data Buffer Overflow, Authenticated Payload Timeout
+Expired, and the LE events Connection Complete, Enhanced Connection Complete (v1, with the local and the peer's
+resolvable private address), Connection Update Complete, Read Remote Features Complete, Long Term Key Request,
+Remote Connection Parameter Request, Data Length Change, PHY Update Complete and, with extended advertising,
+Advertising Set Terminated.
+
+Behaviour worth knowing:
+
+- **No public address.** Read `BD_ADDR` returns zero; the host sets a static random address with LE Set Random
+  Address (TrouBLE's `set_random_address`). Own address type 0x02 is treated as 0x03.
+- **Flow control:** LE Read Buffer Size reports the link layer's queue towards the air (27 octets and 4 packets, or
+  251 and 2 with `data-length`). A packet counts as completed once the central acknowledged it, so a host within its
+  credits always finds room; a packet beyond them is dropped with Data Buffer Overflow. There is no flow control
+  towards the host: the link layer does not acknowledge a packet from the central while its queue towards the host is
+  full, and the central sends it again.
+- **Handles** count up from 0 to 0x0EFF and wrap, so a command for a link that ended cannot reach the next one.
+- **Masked events** are answered as Zephyr's controller does: a masked Long Term Key Request gets the negative reply,
+  a masked Remote Connection Parameter Request is rejected with Unsupported Remote Feature (0x1A). A link whose
+  connection complete event the host masked is never reported, nor its data or its end.
+- **Extended advertising** has one set: connectable undirected, or connectable directed at low duty cycle, without scan
+  response data. A duration or a maximum number of events is refused with 0x11, as the link layer advertises until a
+  central connects or the host stops it.
+
+## Security
+
+The link layer's security does not depend on the host, and the transport keeps it intact across HCI:
+
+- **Order of data and encryption.** The link layer stamps every received fragment with the key generation it was
+  decrypted under: 0 for none, 1 for the key of the first encryption start, one more for each key refresh. The
+  transport puts Encryption Change and Encryption Key Refresh Complete exactly between the data received before the
+  (new) key and the data received under it. A host that checks permissions against the encryption state, as TrouBLE's
+  ATT server does, can never take a write that arrived unencrypted, or under a key it has not yet seen confirmed, for
+  one under the new key. Data under a key whose event never came, because the link ended first, is dropped.
+- **The encryption procedure.** From the central's `LL_ENC_REQ` or `LL_PAUSE_ENC_REQ` until the procedure finished,
+  the central may send only the procedure's next PDU or `LL_TERMINATE_IND` (Core, Vol 6, Part B, 5.1.3); any data
+  ends the link unanswered. The one exception is the specification's own: an `LL_UNKNOWN_RSP` that answers a
+  procedure of ours still waiting ends that procedure with Unsupported Remote Feature (0x1A).
+- **Keys.** The long term key of LE Long Term Key Request Reply goes to the link layer, which overwrites it once the
+  session key is derived, or when the link ends. The session key, IVs and CCM state are overwritten when the link
+  ends, the resolving list's identity resolving keys when the host removes them or on a reset. The transport overwrites
+  its own copies of keys after each call. A copy the compiler makes on the stack is out of reach.
+- **Authenticated payload timeout.** An encrypted link has to carry a packet with a valid MIC at least every 30 s, or
+  as long as the host sets; the link layer pings the central in time and reports the timeout.
+- **Random numbers.** With the feature `embassy-crypto` the hardware RNG, with its bias correction on, is
+  embassy-crypto's global random number driver, which TrouBLE's security manager draws its keys, nonces and passkeys
+  from: no software generator and no seed in between. AES, AES-CMAC and P-256 stay with a software driver such as
+  embassy-crypto-rustcrypto, since the ECB has no decryption.
+- **Privacy.** Resolvable private addresses from the identity resolving key in the resolving list, renewed at the
+  timeout the host sets, also while advertising runs; the central's resolvable private address is resolved for the
+  filter accept list, directed advertising and the connection complete event.
+
+What stays the host's job: pairing, bonding and their policy. TrouBLE's security manager handles LE Secure
+Connections; limits on repeated pairing attempts, bond storage and the Service Changed and ATT timeouts are on the
+host side.
+
+## What the link layer does
+
+- **Advertising:** legacy advertising on LE 1M with all five types, scan responses, the channel map and the filter
+  accept list; or, with `extended-advertising`, an `ADV_EXT_IND` per primary channel pointing to one `AUX_ADV_IND` with
+  up to 245 octets (242 on the nRF51) on LE 1M or LE 2M, and `AUX_CONNECT_REQ` answered within the interframe space.
+- **Connections** as peripheral, with channel selection algorithm 1 or 2. Every LL control procedure a central starts
+  is answered; the link layer starts the feature exchange, the PHY update to LE 2M and, on request, the connection
+  parameters request, data length, version exchange and LE ping. A link whose central sends nothing in its first six
+  intervals ends with 0x3E; the supervision timeout runs from the central's first packet.
+- **The answer within 150 µs:** two transmit slots hold the PDU on the air and the next one, copied and, on an
+  encrypted link, sealed before the event. The answer only decides, switches the slot and patches the header flags,
+  which the MIC does not cover. An answer that comes too late resends the previous PDU with its previous flags, which
+  the central takes as a retransmission. On the nRF52 chips TIMER1 times the turnaround (the fast ramp-up does not work
+  with the radio's own interframe timing); the nRF51 uses the radio's shortcuts.
+- **Late starts are losses, not hangs.** Every radio start and turnaround armed on a timer compare is checked after it
+  was armed. One that was armed after its time, because the CPU was held up, counts as a missed packet: the
+  connection event is missed (anchor unchanged, window widening grows, supervision timeout runs on), the advertising
+  channel is skipped, the scan response or `AUX_CONNECT_RSP` is not sent. Every wait on the radio is bounded. The
+  link's counters report these starts (`Counters::late_starts`).
+- **Peripheral latency** is used only while the link is quiet: not during the first second, not within 200 ms or 8
+  events after a payload in either direction, and not while the host holds it off. After an event in which it heard
+  nothing, the link layer listens at every event until it hears the central again, as Zephyr does.
+- **Encryption:** AES-CCM, key refresh without disconnection, and the rules above.
+- **Data length extension** (`data-length`, nRF52 only): payloads of up to 251 octets each way.
+- **LE 2M** on the nRF52 chips, **LE Coded** on the nRF52833 with `coded-phy`.
+- **LE power control:** the transmit power follows the link between -20 dBm (-40 dBm on the nRF52833) and +4 dBm,
+  and the central may ask for other levels and learns of changes. The nRF52833 can raise the ceiling to +8 dBm.
+- **Counters** of the current or last link: events, missed and skipped events, CRC errors, retransmissions, late
+  crystal starts and late radio starts, and the largest anchor drift.
+
+## Optional features
+
+Each is off by default:
+
+| Feature | What it adds |
+|---|---|
+| `nrf52832` (default), `nrf52833`, `nrf51` | The chip. Exactly one. |
+| `coded-phy` | LE Coded on links and extended advertising. nRF52833 only. |
+| `data-length` | Payloads of up to 251 octets. nRF52 chips only, about 1.5 KB more RAM. |
+| `extended-advertising` | Extended advertising instead of legacy advertising. |
+| `directed-advertising` | Directed advertising to a resolvable private address made with the peer's key. |
+| `event-timing` | `Link::next_connection_event`: when the link layer listens next, for input timed to the events. |
+| `embassy-crypto` | The hardware RNG as embassy-crypto's random number driver. |
+| `defmt` | Logs, and `defmt::Format` for the public types. |
+
+## The chips
+
+**nRF52832.** The reference: it shares its code with the nRF52833 ([`src/chip/nrf52.rs`](src/chip/nrf52.rs)).
+
+**nRF52833.** Same code, with its own errata handling, turnaround timing from Zephyr's `radio_nrf52833.h`, a receiver
+ready allowance of 100 µs on LE 2M, a longer crystal debounce and transmit power up to +8 dBm with
+`Link::set_max_tx_power` ([`src/chip/nrf52833.rs`](src/chip/nrf52833.rs)). With `coded-phy` also LE Coded with S=8
+and S=2: the CCM's rate follows the radio's RATEBOOST through PPI channel 18, as in Zephyr.
+
+**nRF51.** A 16 MHz Cortex-M0 with 16 or 32 KB of RAM. No LE 2M, no data length extension and no fast ramp-up; the
+turnarounds use the radio's shortcuts, and `Radio::new` takes only `RADIO` and `RNG`. `link::Shared` takes 840 bytes,
+a `Connection` 1248 and the link layer task's future 2120 on thumbv6m ([`src/chip/nrf51.rs`](src/chip/nrf51.rs)).
+
+## Changes from nrf-ble
+
+- The host is gone; the HCI transport, the key generation on received data and the `embassy-crypto` driver are new.
+- A radio start or turnaround armed after its time is a lost packet instead of a wait that never ends, in the
+  connection, legacy and extended advertising and the scan response.
+- An `LL_UNKNOWN_RSP` for a procedure of ours that arrives while the central's encryption procedure runs ends that
+  procedure with 0x1A instead of the link (Core, Vol 6, Part B, 5.1.3.1).
+
+## Bring-up
+
+On the first board, with `defmt` and `DEFMT_LOG=nrf_ll=info`:
+
+- the boot line `nrf-ll <commit>: part, variant, package` names the commit and the chip;
+- the 10 s connection report: missed and late events, the crystal's lead, the largest drift and its widening, the
+  answer times;
+- TrouBLE's own log of the initialisation: every command of its `ControlRunner` must complete without an error;
+- pairing, then a key refresh (re-pair on an encrypted link), with a sniffer to confirm the interframe space and the
+  MIC on both sides.
+
+## Checks
+
+[`ci/check.sh`](ci/check.sh) runs the whole matrix: the host tests for each chip with each feature set, Clippy with
+every lint group (`restriction` included) on the host and on the chip's target, the release builds, `rustfmt` and
+`rustdoc`. The crate's [`.cargo/config.toml`](.cargo/config.toml) makes the host the default target, so `cargo test`
+runs on the PC. The crate needs the nightly toolchain its [`rust-toolchain.toml`](rust-toolchain.toml) names: it uses
+const trait implementations, default field values and a few integer conversion features ([`src/lib.rs`](src/lib.rs)).
+
+The crate follows the main branch of every dependency and commits no `Cargo.lock`.
+
+## License
+
+MIT or Apache-2.0, at your option.

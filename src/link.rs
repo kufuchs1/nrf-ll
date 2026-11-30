@@ -1,8 +1,8 @@
 //! The typed interface between the link layer and the host.
 //!
-//! The host in [`crate::host`] talks to the link layer through this module
-//! only, with Rust types and no serialised HCI: no command or event is
-//! encoded into bytes and parsed again.
+//! A host talks to the link layer through this module, with Rust types and no
+//! serialised HCI: no command or event is encoded into bytes and parsed
+//! again. [`crate::hci`] builds the HCI controller on top of it.
 //!
 //! [`Shared`] is the one static the two sides share: the link layer task
 //! ([`crate::controller::run`]) runs in an interrupt executor and the host in
@@ -39,8 +39,9 @@
 //!   itself, not from the order of the two. [`crate::hci`] puts the two into
 //!   the order of reception with it.
 //!
-//! The event queue holds [`EVENT_QUEUE`] events, as the thread executor stalls
-//! for about 3 s during a P-256 multiplication. The connection keeps three
+//! The event queue holds [`EVENT_QUEUE`] events, as the thread executor may
+//! stall for seconds during a P-256 multiplication in software (about 3 s on
+//! the nRF51). The connection keeps three
 //! more until the queue has room, and ends the link with a hardware failure
 //! (0x03) if a fourth one does not fit.
 //!
@@ -51,9 +52,8 @@
 //! room, [`Link::tx_room_changed`] waits until the link layer took a fragment
 //! from the queue or the central acknowledged some, and [`Link::in_flight`]
 //! counts the fragments of the link that the central has not acknowledged
-//! yet, so the host can bound the fragments in flight, two by default or
-//! `engine::Config::notify_depth`, and learn when the central received what
-//! it sent.
+//! yet, so the host can bound the fragments in flight and learn when the
+//! central received what it sent.
 //!
 //! # Timing data to the connection events
 //!

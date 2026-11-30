@@ -780,19 +780,16 @@ impl Hci<'_> {
         if min_high != 0 {
             return Err(UNSUPPORTED);
         }
-        let adv = AdvParams::new(kind)
-            .interval(u16::from_le_bytes([min_low, min_mid]))
-            .channel_map(channel_map)
-            .filter_policy(filter_policy)
-            .peer(peer)
-            .private(private)
-            .secondary_phy(phy(secondary)?);
-        #[cfg(feature = "coded-phy")]
-        let adv = adv.primary_phy(phy(primary)?);
-        #[cfg(not(feature = "coded-phy"))]
-        if primary != 1 {
-            return Err(UNSUPPORTED);
-        }
+        let adv = with_primary(
+            AdvParams::new(kind)
+                .interval(u16::from_le_bytes([min_low, min_mid]))
+                .channel_map(channel_map)
+                .filter_policy(filter_policy)
+                .peer(peer)
+                .private(private)
+                .secondary_phy(phy(secondary)?),
+            primary,
+        )?;
         self.state.lock(|state| {
             if state.set.is_some_and(|set| set != handle) {
                 return Err(MEMORY_FULL);
@@ -873,6 +870,23 @@ fn range(params: &mut Params<'_>) -> Result<ParamRange, u8> {
     let range = ParamRange::new(params.u16()?, params.u16()?, params.u16()?, params.u16()?);
     let _event_length = (params.u16()?, params.u16()?);
     Ok(range)
+}
+
+/// `adv` with the primary channels' PHY of the HCI value `primary`: LE 1M,
+/// or with the feature `coded-phy` LE Coded with S=8.
+#[cfg(all(feature = "extended-advertising", feature = "coded-phy"))]
+const fn with_primary(adv: AdvParams, primary: u8) -> Result<AdvParams, u8> {
+    match phy(primary) {
+        Ok(selected) => Ok(adv.primary_phy(selected)),
+        Err(status) => Err(status),
+    }
+}
+
+/// `adv`, whose primary channels are on LE 1M, the only PHY they take
+/// without the feature `coded-phy`.
+#[cfg(all(feature = "extended-advertising", not(feature = "coded-phy")))]
+const fn with_primary(adv: AdvParams, primary: u8) -> Result<AdvParams, u8> {
+    if primary == 1 { Ok(adv) } else { Err(UNSUPPORTED) }
 }
 
 /// A Command Complete event with status success and `values`.

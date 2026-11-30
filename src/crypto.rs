@@ -2,8 +2,8 @@
 //!
 //! The link derives its session key with the ECB and encrypts and decrypts
 //! its packets with AES-CCM on the fly with the radio. [`encrypt_block`]
-//! serves the host ([`crate::host::Ecb`]) and the resolvable private
-//! addresses.
+//! serves the resolvable private addresses and HCI's LE Encrypt
+//! ([`crate::hci`]).
 //!
 //! The ECB shares its AES core with the CCM, which aborts a running ECB
 //! operation. [`encrypt_block`] runs with interrupts off, so the link layer
