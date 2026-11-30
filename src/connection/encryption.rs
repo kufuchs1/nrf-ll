@@ -74,7 +74,10 @@ impl Phase {
     /// or pauses, the central may only take the procedure on or end the link
     /// (Core, Vol 6, Part B, 5.1.3), for the first start as for a key
     /// refresh, also while the host looks up the key. Any other answer would
-    /// be queued in front of the next step.
+    /// be queued in front of the next step. The connection takes one more
+    /// PDU, which the opcode alone does not tell apart: an `LL_UNKNOWN_RSP`
+    /// that names the PDU of a procedure of ours still waiting for its
+    /// answer, and ends it (`Connection::unknown_to_ours`).
     pub(super) const fn control_rule(self, code: u8) -> (bool, bool) {
         match self {
             Self::AwaitingEntropy(_) | Self::AwaitingKey(..) => (code == OP_TERMINATE_IND, false),

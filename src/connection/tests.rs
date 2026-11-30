@@ -32,6 +32,24 @@ const REQUEST: ConnectInd = ConnectInd {
     win_size:         1,
 };
 
+/// Our procedures an `LL_UNKNOWN_RSP` of the central ends, by the opcode of
+/// the PDU it names.
+const OURS: [u8; 5] = [OP_PERIPHERAL_FEATURE_REQ, OP_PHY_REQ, OP_LENGTH_REQ, OP_CONNECTION_PARAM_REQ, OP_PING_REQ];
+
+/// The phases of the encryption start and pause procedures.
+const ENCRYPTION_PROCEDURE: [Phase; 7] = [
+    Phase::AwaitingEntropy(KeyLookup { ediv: [0; 2], rand: [0; 8] }),
+    Phase::AwaitingKey(KeyLookup { ediv: [0; 2], rand: [0; 8] }, true),
+    Phase::Starting,
+    Phase::AwaitingStartResponse,
+    Phase::Pausing,
+    Phase::AwaitingPauseResponse,
+    Phase::Paused,
+];
+
+/// What a test sets up on a connection before the central's PDU comes.
+type Prepare = fn(&mut Connection);
+
 /// The steps of a connection that the tests take one at a time.
 impl Connection {
     /// The acknowledgement of our PDU alone.
@@ -2840,5 +2858,215 @@ fn a_reception_into_a_tx_slot_is_counted_and_cleared() {
         assert!(link.slots.1.sealed.0[DATA_BUFFER_LEN..].iter().all(|&byte| byte == 0));
         link.check_slots::<true>();
         assert_eq!(link.stats.slot_overruns, 1);
+    }
+}
+
+/// Puts our procedure that sent `opcode` on `link` as waiting for the
+/// central's answer until 40 s, as `start_procedures` and `check_payload`
+/// start them; the feature exchange and the PHY request for the host.
+fn start_ours(link: &mut Connection, opcode: u8) {
+    let deadline = At(PROCEDURE_TIMEOUT_US.0);
+    match opcode {
+        OP_PERIPHERAL_FEATURE_REQ => {
+            link.host_queries = QUERY_FEATURES;
+            link.features_request = Request::Requested(deadline);
+        },
+        OP_PHY_REQ => {
+            link.host_phy = Some([2, 2]);
+            link.phy_request = Request::Requested(deadline);
+        },
+        OP_LENGTH_REQ => link.length_request = Request::Requested(deadline),
+        OP_CONNECTION_PARAM_REQ => link.param_request = Some(deadline),
+        _ => link.ping_request = Some(deadline),
+    }
+}
+
+/// Delivers the central's control PDU `payload` through the receive path,
+/// encrypted where the phase receives encrypted packets and acknowledging
+/// nothing of ours, and processes it as after the event. Returns whether
+/// the packet was taken.
+fn deliver_control(link: &mut Connection, payload: &[u8], shared: &Shared) -> bool {
+    let encrypted = link.encryption.phase.rx_on();
+    let len = u8::try_from(payload.len()).unwrap_or(u8::MAX);
+    let header = Llid::Control.bits() | if link.seq.nesn { SN } else { 0 } | if link.seq.sn { NESN } else { 0 };
+    let mut rx = PacketBuffer::ZERO;
+    rx.0[0] = header;
+    rx.0[1] = if encrypted { len.strict_add(crypto::MIC_LEN) } else { len };
+    // What the CCM decrypted, or the packet itself.
+    let plain = if encrypted { link.rx_plain.bytes_mut().as_mut_slice() } else { rx.0.as_mut_slice() };
+    for (target, &byte) in plain.iter_mut().zip([header, len, 0].iter().chain(payload)) {
+        *target = byte;
+    }
+    let taken = link.receive(header, rx.0[1], true, 999, shared) == Some(true) && link.seq.received;
+    if taken {
+        link.stash(&rx, encrypted, shared);
+    }
+    link.process(shared);
+    taken
+}
+
+#[test]
+fn an_unknown_response_to_our_feature_exchange_ends_it_while_encryption_starts() {
+    use core::{
+        future::Future as _,
+        pin::pin,
+        task::{Context, Waker},
+    };
+    let mut request = [0x11; 23];
+    request[0] = OP_ENC_REQ;
+    // The central's unknown response comes while the host looks up the key,
+    // while our start request waits to go out, both plain, or once it went
+    // out, encrypted.
+    for step in 0_i32..3_i32 {
+        let shared = Shared::new();
+        shared.set_connected(true);
+        let prefetch = Prefetch::new();
+        let mut worker = pin!(prefetch.run_with(async |bytes: &mut [u8]| bytes.fill(0x22)));
+        let mut link = connection();
+        link.establishment_deadline = None;
+        // The host asks for the central's features: our request goes out.
+        link.host_queries = QUERY_FEATURES;
+        link.start_procedures(At(0), &shared);
+        assert!(matches!(link.features_request, Request::Requested(_)));
+        assert_eq!(send_queue(&mut link, &shared), vec![(OP_PERIPHERAL_FEATURE_REQ, false)]);
+        // The central starts encryption before it answers.
+        assert!(deliver_control(&mut link, &request, &shared));
+        assert!(worker.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        link.drive_host(At(10), &shared, &prefetch);
+        assert!(matches!(link.encryption.phase, Phase::AwaitingKey(_, true)));
+        assert_eq!(send_queue(&mut link, &shared), vec![(OP_ENC_RSP, false)]);
+        let deadline = assert_some!(link.procedure_deadline);
+        let unknown = |peripheral: &mut Connection, phase: Phase| {
+            assert!(peripheral.encryption.phase == phase);
+            assert!(deliver_control(peripheral, &[OP_UNKNOWN_RSP, OP_PERIPHERAL_FEATURE_REQ], &shared));
+            peripheral.drive_host(At(20), &shared, &prefetch);
+            assert_eq!(peripheral.abort, None);
+            assert!(peripheral.features_request == Request::Done);
+            assert_eq!(peripheral.host_queries & QUERY_FEATURES, 0);
+            // Nothing is answered, and the encryption goes on as before.
+            assert!(peripheral.encryption.phase == phase);
+            assert_eq!(peripheral.procedure_deadline, Some(deadline));
+        };
+        if step == 0_i32 {
+            unknown(&mut link, Phase::AwaitingKey(KeyLookup { ediv: [0x11; 2], rand: [0x11; 8] }, true));
+            assert!(link.queue.is_empty());
+        }
+        // The host's key, as `drive_encryption` takes it, without the ECB and
+        // the CCM, which the host tests lack.
+        link.encryption.phase = Phase::Starting;
+        link.enqueue(Llid::Control, &[OP_START_ENC_REQ]);
+        if step == 1_i32 {
+            unknown(&mut link, Phase::Starting);
+        }
+        assert_eq!(send_queue(&mut link, &shared), vec![(OP_START_ENC_REQ, false)]);
+        link.exchanged(At(1000));
+        if step == 2_i32 {
+            unknown(&mut link, Phase::AwaitingStartResponse);
+            assert!(link.queue.is_empty());
+        }
+        // The central's start response completes the encryption.
+        assert!(deliver_control(&mut link, &[OP_START_ENC_RSP], &shared));
+        assert_eq!(link.abort, None);
+        assert!(link.encryption.phase == Phase::Encrypted);
+        assert_eq!(link.procedure_deadline, None);
+        assert_eq!(send_queue(&mut link, &shared), vec![(OP_START_ENC_RSP, true)]);
+        // The host learns that the central does not know the feature exchange,
+        // between the key request and the encryption.
+        let events: Vec<Event> = from_fn(|| shared.take_event()).collect();
+        assert_eq!(events, vec![
+            Event::LtkRequest { ediv: 0x1111, rand: [0x11; 8] },
+            Event::RemoteFeatures { features: [0; 8], status: ERROR_UNSUPPORTED_FEATURE },
+            Event::Encryption { on: true, refresh: false, status: 0 },
+        ]);
+        // Its deadline went with it, and it is not asked again; the next
+        // procedure of ours, if any, starts.
+        link.start_procedures(At(PROCEDURE_TIMEOUT_US.0), &shared);
+        assert_eq!(link.abort, None);
+        assert!(link.features_request == Request::Done);
+        assert_ne!(link.queue.front().map(|queued| queued.data[0]), Some(OP_PERIPHERAL_FEATURE_REQ));
+    }
+}
+
+#[test]
+fn an_unknown_response_ends_our_procedure_alike_with_and_without_an_encryption_procedure() {
+    let phases = [Phase::Plain, Phase::Encrypted].into_iter().chain(ENCRYPTION_PROCEDURE);
+    for phase in phases {
+        for opcode in OURS {
+            let shared = Shared::new();
+            shared.set_connected(true);
+            let mut link = connection();
+            link.establishment_deadline = None;
+            link.encryption.phase = phase;
+            let deadline = (!phase.is_idle()).then_some(At(1_000_000));
+            link.procedure_deadline = deadline;
+            start_ours(&mut link, opcode);
+            assert!(deliver_control(&mut link, &[OP_UNKNOWN_RSP, opcode], &shared));
+            assert_eq!(link.abort, None);
+            assert!(link.queue.is_empty());
+            assert!(link.encryption.phase == phase);
+            assert_eq!(link.procedure_deadline, deadline);
+            // Our procedure ended, and its deadline with it.
+            assert!(!link.unknown_to_ours(OP_UNKNOWN_RSP, &[opcode]));
+            link.service_queries(At(1), &shared);
+            link.start_procedures(At(PROCEDURE_TIMEOUT_US.0), &shared);
+            assert_eq!(link.abort, None);
+            // The host learns of it as of any failure of the procedure.
+            let expected = match opcode {
+                OP_PERIPHERAL_FEATURE_REQ => {
+                    Some(Event::RemoteFeatures { features: [0; 8], status: ERROR_UNSUPPORTED_FEATURE })
+                },
+                OP_PHY_REQ => Some(Event::PhyUpdated {
+                    rx:     link.phy.hci(),
+                    status: ERROR_UNSUPPORTED_FEATURE,
+                    tx:     link.tx_phy.hci(),
+                }),
+                OP_CONNECTION_PARAM_REQ => {
+                    Some(Event::ParamsUpdated { params: link.current_params(), status: ERROR_UNSUPPORTED_FEATURE })
+                },
+                _ => None,
+            };
+            assert_eq!(shared.take_event(), expected);
+            assert_eq!(queued(&shared), 0);
+            assert_eq!(link.length.unsupported, opcode == OP_LENGTH_REQ);
+            assert!(link.host_phy.is_none() && link.host_queries == 0);
+            if !phase.is_idle() {
+                // Data still ends the link unacknowledged.
+                let header = Llid::Start.bits() | if link.seq.nesn { SN } else { 0 };
+                assert_eq!(link.receive(header, 5, true, 999, &shared), None);
+                assert_eq!(link.abort, Some(ERROR_MIC_FAILURE));
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unknown_response_that_ends_nothing_of_ours_ends_the_link_while_encryption_runs() {
+    for phase in ENCRYPTION_PROCEDURE {
+        // A procedure of ours that does not run, our version indication,
+        // which every controller has to know, a PDU of the encryption
+        // procedure, a response to our running procedure of the wrong length,
+        // and one to a procedure the central already answered.
+        let cases: [(&[u8], Prepare); 5] = [
+            (&[OP_UNKNOWN_RSP, OP_PHY_REQ], |_| {}),
+            (&[OP_UNKNOWN_RSP, OP_VERSION_IND], |link| {
+                link.version_request = Request::Requested(At(PROCEDURE_TIMEOUT_US.0));
+            }),
+            (&[OP_UNKNOWN_RSP, OP_START_ENC_REQ], |link| start_ours(link, OP_PERIPHERAL_FEATURE_REQ)),
+            (&[OP_UNKNOWN_RSP, OP_PERIPHERAL_FEATURE_REQ, 0], |link| start_ours(link, OP_PERIPHERAL_FEATURE_REQ)),
+            (&[OP_UNKNOWN_RSP, OP_PERIPHERAL_FEATURE_REQ], |link| link.features_request = Request::Done),
+        ];
+        for (payload, setup) in cases {
+            let shared = Shared::new();
+            let mut link = connection();
+            link.encryption.phase = phase;
+            setup(&mut link);
+            let before = (link.features_request, link.version_request, link.phy_request);
+            assert!(deliver_control(&mut link, payload, &shared));
+            assert_eq!(link.abort, Some(ERROR_PDU_NOT_ALLOWED));
+            assert!(link.queue.is_empty());
+            assert!(link.encryption.phase == phase);
+            assert!((link.features_request, link.version_request, link.phy_request) == before);
+            assert!(link.feature_error.is_none() && link.phy_status.is_none());
+        }
     }
 }

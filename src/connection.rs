@@ -2021,8 +2021,10 @@ impl Connection {
     fn handle_control(&mut self, payload: &[u8], encrypted: bool) {
         let Some((&code, params)) = payload.split_first() else { return };
         // While encryption starts or pauses, the central may only take the
-        // procedure on or end the link (`Phase::control_rule`).
-        let (allowed, can_answer) = self.encryption.phase.control_rule(code);
+        // procedure on or end the link (`Phase::control_rule`), or end a
+        // procedure of ours it does not know ([`Self::unknown_to_ours`]).
+        let (rule, can_answer) = self.encryption.phase.control_rule(code);
+        let allowed = rule || self.unknown_to_ours(code, params);
         if !allowed {
             self.abort = Some(ERROR_PDU_NOT_ALLOWED);
             return;
@@ -3538,6 +3540,34 @@ impl Connection {
         match self.phy_ahead {
             Some(phy) => now.min(payload_within(phy, self.length.tx_time(time_floor(phy)), octets, mic)),
             None => now,
+        }
+    }
+
+    /// Whether `code` with `params` is an `LL_UNKNOWN_RSP` that names the PDU
+    /// of a procedure of ours still waiting for the central's answer: our
+    /// feature exchange, PHY request, data length request, connection
+    /// parameter request or ping. Such a response is the answer of a central
+    /// that does not know the procedure, and may come while the central's
+    /// encryption start or pause runs, as the central may have queued it
+    /// before it started that procedure. It then ends our procedure as
+    /// outside of it ([`Self::handle_rejection`]), with Unsupported Remote
+    /// Feature, and changes nothing of the encryption procedure and queues
+    /// nothing in front of its next step, as in Zephyr, whose `ull_cp_rx`
+    /// gives an `LL_UNKNOWN_RSP` naming the PDU of the active local procedure
+    /// to that procedure, also while the remote encryption procedure runs and
+    /// has paused the local ones (`llcp_lr_pause`). Any other unknown
+    /// response, also one that names our version indication, which every
+    /// controller has to know and whose unknown response Zephyr ends the link
+    /// for, takes no procedure of ours on.
+    const fn unknown_to_ours(&self, code: u8, params: &[u8]) -> bool {
+        let (OP_UNKNOWN_RSP, &[opcode]) = (code, params) else { return false };
+        match opcode {
+            OP_PERIPHERAL_FEATURE_REQ => matches!(self.features_request, Request::Requested(_)),
+            OP_PHY_REQ => matches!(self.phy_request, Request::Requested(_)),
+            OP_LENGTH_REQ => matches!(self.length_request, Request::Requested(_)),
+            OP_CONNECTION_PARAM_REQ => self.param_request.is_some(),
+            OP_PING_REQ => self.ping_request.is_some(),
+            _ => false,
         }
     }
 
