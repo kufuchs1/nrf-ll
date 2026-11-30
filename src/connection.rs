@@ -2922,18 +2922,7 @@ impl Connection {
             state,
             rssi
         );
-        if let Expect::Window { start, size } = self.expect {
-            let next = start.after(self.interval);
-            // Six transmit windows, events 0 to 5, are listened at before the
-            // link fails to establish, as Zephyr counts them down
-            // (`connect_expire` in `ull_conn.c`): a window from the deadline
-            // on is not (Core, Vol 6, Part B, 4.5.2). The deadline itself is
-            // only checked between events, after the next window opened.
-            if self.establishment_deadline.is_some_and(|deadline| deadline.reached_by(next)) {
-                self.abort = Some(ERROR_FAILED_TO_ESTABLISH);
-            }
-            self.expect = Expect::Window { start: next, size };
-        }
+        self.pass_window();
     }
 
     /// Retains a host notification without blocking radio progress. A
@@ -2968,6 +2957,24 @@ impl Connection {
             *slot = Some(event);
         } else {
             self.abort = Some(ERROR_HARDWARE_FAILURE);
+        }
+    }
+
+    /// Moves an expected transmit window to the next event, once the
+    /// current one passed unheard, missed or skipped: the window of each
+    /// event lies one interval after the last.
+    const fn pass_window(&mut self) {
+        if let Expect::Window { start, size } = self.expect {
+            let next = start.after(self.interval);
+            // Six transmit windows, events 0 to 5, are listened at before the
+            // link fails to establish, as Zephyr counts them down
+            // (`connect_expire` in `ull_conn.c`): a window from the deadline
+            // on is not (Core, Vol 6, Part B, 4.5.2). The deadline itself is
+            // only checked between events, after the next window opened.
+            if self.establishment_deadline.is_some_and(const |deadline| deadline.reached_by(next)) {
+                self.abort = Some(ERROR_FAILED_TO_ESTABLISH);
+            }
+            self.expect = Expect::Window { start: next, size };
         }
     }
 
@@ -3553,8 +3560,7 @@ impl Connection {
                 break Ended::Error(reason);
             }
             if !clock.ensure_crystal().await && window.enable.reached_by(clock.now()) {
-                self.stats.skipped = self.stats.skipped.wrapping_add(1);
-                self.counter = self.counter.wrapping_add(1);
+                self.skip_event();
                 continue;
             }
             radio.set_channel(channel);
@@ -3697,6 +3703,16 @@ impl Connection {
             self.length.time_floor = floor;
             self.length.reported = self.length.effective();
         }
+    }
+
+    /// Skips the current event, whose radio start passed before the crystal
+    /// ran: counted as skipped, and a transmit window still expected moves
+    /// to the next event with the counter, as for a window missed, so that
+    /// the window of each event stays one interval after the last.
+    const fn skip_event(&mut self) {
+        self.stats.skipped = self.stats.skipped.wrapping_add(1);
+        self.counter = self.counter.wrapping_add(1);
+        self.pass_window();
     }
 
     /// Passes the events from the current one up to `to` without listening,

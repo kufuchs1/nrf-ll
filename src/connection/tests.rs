@@ -3908,6 +3908,46 @@ fn a_link_that_hears_nothing_in_six_transmit_windows_fails_to_establish() {
     );
 }
 
+/// An event skipped because the crystal ran too late for its radio start
+/// moves the transmit window still expected with the counter: the window of
+/// the next event lies one interval later, on that event's channel, and a
+/// skipped window counts among the six before the link fails to establish.
+/// A window left behind would be listened at on the next event's channel,
+/// one interval early, for every event after.
+#[test]
+fn a_skipped_event_moves_the_transmit_window_with_the_counter() {
+    let mut link = connection();
+    let deadline = assert_some!(link.establishment_deadline);
+    let start = match link.expect {
+        Expect::Window { start, size: _ } => start,
+        Expect::Anchor => At(0),
+    };
+    assert_ne!(start, At(0), "a new link expects its transmit window");
+    link.skip_event();
+    assert_eq!((link.counter, link.stats.skipped), (1, 1));
+    assert!(matches!(link.expect, Expect::Window { start: next, size: _ } if next == start.after(link.interval)));
+    // Skipped or missed, events 0 to 5 are the six windows.
+    for event in 1_u16..6_u16 {
+        assert_eq!(link.abort, None, "event {event}");
+        if event & 1 == 0 {
+            link.skip_event();
+        } else {
+            let window = link.window();
+            let channel = link.hopping.channel(&link.map, link.counter);
+            link.note_miss(channel, window);
+            link.counter = link.counter.wrapping_add(1);
+        }
+    }
+    assert_eq!(link.abort, Some(ERROR_FAILED_TO_ESTABLISH));
+    assert!(matches!(link.expect, Expect::Window { start: next, size: _ } if next == deadline));
+    // Once the anchor is known, a skip moves only the counter.
+    let mut anchored = latent(false);
+    let expect = anchored.window_at(anchored.counter.wrapping_add(1));
+    anchored.skip_event();
+    assert!(matches!(anchored.expect, Expect::Anchor));
+    assert_eq!(anchored.window().enable, expect.enable);
+}
+
 #[test]
 fn an_event_of_the_central_s_packet_cleared_by_the_rearming_is_told_by_its_capture() {
     let ours = At(10_000);
