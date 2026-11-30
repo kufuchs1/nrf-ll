@@ -4,7 +4,9 @@
 //! answer the radio meanwhile. A flash owner asks the link layer to park
 //! between two radio events, before it advertises or listens again, and
 //! releases it when done. A connection survives the pause: its events that
-//! pass meanwhile are skipped, as with peripheral latency.
+//! pass meanwhile are skipped, as with peripheral latency. Every sleep of the
+//! link layer ends for a request, also the one between two advertising
+//! events, which then goes on to the same event.
 //!
 //! Both sides change the request and the parked state together in a
 //! critical section, so a request that is cancelled at any point, or followed
@@ -53,7 +55,7 @@ impl State {
 }
 
 /// Parks the link layer and returns once it is parked. Only one owner may
-/// ask at a time; the firmware's single profile store is it. Dropping the
+/// ask at a time, such as the firmware's one flash store. Dropping the
 /// future before it returns withdraws the request.
 #[inline]
 pub async fn acquire() -> Guard {
@@ -76,6 +78,11 @@ async fn park() {
         RESUME.reset();
         let parked = STATE.lock(|state| {
             state.parked = state.requested;
+            if !state.requested {
+                // Every request so far was served: a wake one of them left
+                // would only cut the link layer's next sleep short.
+                WAKE.reset();
+            }
             state.requested
         });
         if !parked {
@@ -142,6 +149,8 @@ mod tests {
         drop(second_guard);
         assert!(parked.as_mut().poll(&mut context()).is_ready());
         assert!(!pending());
+        // The served requests leave no wake behind.
+        assert!(pin!(requested()).as_mut().poll(&mut context()).is_pending());
 
         // Withdrawn before the link layer saw it.
         let withdrawn_pending = {

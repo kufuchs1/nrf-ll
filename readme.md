@@ -98,6 +98,9 @@ service whose value needs an encrypted link, Just Works pairing and a notificati
   and the channel groups 0 and 1, and 4 on the nRF52 chips. It takes Embassy's tokens where they exist;
   `nrf_ll::PPI_CHANNELS` and `nrf_ll::PPI_GROUPS` hold the masks for a const assert against the firmware's own channels
   and groups. Use `time-driver-rtc1` for Embassy's clock.
+- Wrap every NVMC write or erase, such as of the bonds TrouBLE hands the application, in
+  `nrf_ll::maintenance::acquire()` and hold its guard until the flash is done: the link layer parks the radio
+  between two events for it, also while it advertises.
 - Start the 32.768 kHz crystal through Embassy's `lfclk_source`, or run `clock::calibrate_rc` with the RC
   oscillator (the link layer then counts on 500 ppm). On the nRF51, set the crystals with `Clock::with_config` and keep
   Embassy's `hfclk_source` internal.
@@ -281,6 +284,12 @@ host side.
 - **Peripheral latency** is used only while the link is quiet: not during the first second, not within 200 ms or 8
   events after a payload in either direction, and not while the host holds it off. After an event in which it heard
   nothing, the link layer listens at every event until it hears the central again, as Zephyr does.
+- **Flash writes** run between two radio events: `maintenance::acquire` parks the radio, as the CPU stops while
+  the NVMC writes or erases, and the guard it returns releases it. Every sleep of the link layer ends for a request,
+  the idle wait, the connection's and the one between two advertising events; the last serves it and sleeps on to
+  the same event, so the advertising interval and the 1.28 s of high duty cycle directed advertising hold however
+  often flash is written. Connection events that pass meanwhile are skipped, as with peripheral latency, and the
+  progress deadline of `health` is armed again after each pause.
 - **Encryption:** AES-CCM, key refresh without disconnection, and the rules above.
 - **Data length extension** (`data-length`, nRF52 only): payloads of up to 251 octets each way.
 - **LE 2M** on the nRF52 chips, **LE Coded** on the nRF52833 with `coded-phy`.
@@ -356,6 +365,9 @@ a `Connection` 1544 and the link layer task's future 2384 on thumbv6m ([`src/chi
   before its next event, instead of leaving the central's data of that event unacknowledged.
 - Private directed advertising accepts a connection request from the target on air also without address resolution,
   as Zephyr does, instead of refusing every central that does not answer from its identity.
+- A flash request while advertising is served at once, and the sleep goes on to the same advertising event, instead
+  of waiting for the rest of the advertising interval, up to 10.24 s; the progress deadline is armed again after it.
+  A request that was served leaves no wake behind that would cut the link layer's next sleep short.
 - A wait in thread mode, such as a synchronous RNG fill of the host or an ECB block, ends with `SEV`, so the thread
   executor still runs a task whose wake its `WFE` took, and a synchronous RNG fill arms the data-ready interrupt before
   every sleep instead of once, so a byte the link layer's asynchronous fill takes no longer stalls it.

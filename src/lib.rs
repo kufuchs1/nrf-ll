@@ -96,7 +96,7 @@ pub mod hci;
 pub mod health;
 /// The typed interface between the link layer and the host.
 pub mod link;
-/// Flash maintenance while disconnected.
+/// Flash maintenance between radio events.
 pub mod maintenance;
 /// Link layer packet formats.
 pub mod pdu;

@@ -5,7 +5,7 @@
 use crate::advertiser::Setup;
 use crate::{
     advertiser::{self, Accepted, Counters, Settings},
-    clock::{Clock, Micros, SETUP},
+    clock::{At, Clock, Micros, SETUP},
     connection::{Connection, Ended},
     health,
     link::{ConnectionParams, Event, Shared},
@@ -41,6 +41,59 @@ impl Drop for Taken<'_> {
     fn drop(&mut self) { self.0.resolving.clear(); }
 }
 
+/// What ended a sleep between two advertising events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Woken {
+    /// The host changed the advertising: the next pass reads it again.
+    Changed,
+    /// The next event is due.
+    Due,
+    /// A flash owner asked the link layer to park.
+    Maintenance,
+}
+
+/// The sleep between two advertising events and the flash maintenance it
+/// serves, replaceable for tests.
+trait Pause {
+    /// Parks the radio while flash maintenance is requested.
+    async fn service(&mut self);
+    /// Sleeps towards the next event until it is due or something
+    /// interrupts the sleep.
+    async fn sleep(&mut self) -> Woken;
+}
+
+/// The sleep of the link layer task between two advertising events, which
+/// ends at `wake`.
+struct Between<'task, 'radio, 'clock> {
+    /// The link layer's clock.
+    clock:  &'task mut Clock<'clock>,
+    /// The radio, parked for flash maintenance.
+    radio:  &'task mut Radio<'radio>,
+    /// The host's state.
+    shared: &'task Shared,
+    /// When the sleep ends.
+    wake:   At,
+}
+
+impl Pause for Between<'_, '_, '_> {
+    async fn service(&mut self) {
+        maintenance::service(self.clock, self.radio).await;
+        // The service suspends the progress deadline, as at the loop's top.
+        health::checkpoint(15);
+    }
+
+    async fn sleep(&mut self) -> Woken {
+        let mut woken = Woken::Due;
+        let interrupt = async {
+            woken = match select(self.shared.changed(), maintenance::requested()).await {
+                Either::First(()) => Woken::Changed,
+                Either::Second(()) => Woken::Maintenance,
+            };
+        };
+        if self.clock.sleep_until(self.wake, interrupt).await { Woken::Due } else { woken }
+    }
+}
+
 /// Ends high duty cycle directed advertising after its time. `since` is
 /// when the advertising was enabled. Returns true if it ended.
 async fn check_limits(settings: &Settings, since: &mut Option<Instant>, shared: &Shared) -> bool {
@@ -57,6 +110,28 @@ async fn check_limits(settings: &Settings, since: &mut Option<Instant>, shared: 
         shared.signal_reset();
     }
     true
+}
+
+/// Sleeps to the next advertising event, serving flash maintenance on the
+/// way: a flash owner waits at most for the park, not for the rest of an
+/// advertising interval. A sleep a maintenance request cut short goes on to
+/// the same event, so the advertising interval holds, and only a change of
+/// the advertising counts as one: high duty cycle directed advertising keeps
+/// its time limit however often flash is written meanwhile. Returns true if
+/// the event is due, false if the advertising changed.
+async fn sleep_between_events<P>(pause: &mut P) -> bool
+where
+    P: Pause,
+{
+    loop {
+        match pause.sleep().await {
+            Woken::Changed => return false,
+            Woken::Due => return true,
+            // A wake that a request left after it was served makes the
+            // service return at once.
+            Woken::Maintenance => pause.service().await,
+        }
+    }
 }
 
 /// Time until the next advertising event. The random delay comes from the
@@ -139,7 +214,7 @@ pub async fn run<const SLOT_GUARD: bool>(radio: &mut Radio<'_>, clock: &mut Cloc
             // must be at most 3.75 ms apart, which the loop's own time would
             // otherwise exceed.
             let wake = if high_duty { next } else { next.after(SETUP) };
-            if !clock.sleep_until(wake, shared.changed()).await {
+            if !sleep_between_events(&mut Between { clock: &mut *clock, radio: &mut *radio, shared, wake }).await {
                 since = None;
             }
             continue;
