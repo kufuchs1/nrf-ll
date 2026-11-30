@@ -30,7 +30,10 @@
 //!   layer receives no data while that event waits for room.
 //! - [`Event::Disconnected`] comes after the last fragment of its link: the
 //!   link layer queues it only once the host has read every fragment it
-//!   acknowledged.
+//!   acknowledged, and it is the last event of its link: every event the
+//!   connection kept back for want of room, an [`Event::Encryption`] and the
+//!   [`Event::ParamsUpdated`] that ends a parameter request of the host's among
+//!   them, comes before it.
 //! - Each [`AclIn`] says whether its PDU was received encrypted, and under
 //!   which key generation ([`AclIn::key`]): 0 for none, 1 for the key of the
 //!   first encryption start, one more for each key refresh. Encrypted data can

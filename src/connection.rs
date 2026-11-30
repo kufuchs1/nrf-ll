@@ -2200,7 +2200,12 @@ impl Connection {
         counter
     }
 
-    /// Drains retained notifications before the final disconnection event.
+    /// Drains retained notifications, a held encryption change, owed
+    /// parameter updates and the outcome of the host's own parameter request
+    /// that ended without an update, in this order, before the final
+    /// disconnection event: the host learns every outcome of the link, its
+    /// encryption above all, before it learns that the link ended. Returns
+    /// `false` if a reset cut the wait for room in the event queue.
     pub(crate) async fn flush_after_disconnect(&mut self, shared: &Shared) -> bool {
         for slot in &mut self.notifications {
             if let Some(event) = slot.take()
@@ -2228,6 +2233,13 @@ impl Connection {
                 return false;
             }
             self.updates_owed.0 = owed.saturating_sub(1);
+        }
+        if let Some(status) = self.param_status.take() {
+            let event = Event::ParamsUpdated { params: self.current_params(), status };
+            if matches!(select(shared.push_event(event), shared.reset_requested()).await, Either::Second(())) {
+                return false;
+            }
+            shared.finish_param_request();
         }
         true
     }

@@ -17,7 +17,7 @@ use crate::{
     pdu::{BUFFER_LEN, Peer},
 };
 use alloc::{vec, vec::Vec};
-use core::{iter::from_fn, ops::RangeInclusive};
+use core::{iter::from_fn, ops::RangeInclusive, pin::Pin};
 
 /// The connection request of the tests' connections: `CONNECT_IND`
 /// parameters, window offset 0 and size 1.
@@ -3607,6 +3607,70 @@ fn encrypted_data_is_marked_before_the_host_learns_of_the_encryption() {
     let acl = assert_some!(full.take_acl_in());
     assert!(acl.encrypted());
     assert!(!queued_encryption(&full));
+}
+
+/// Polls `future` once: its output, `None` if it blocks.
+fn poll_once<F>(future: Pin<&mut F>) -> Option<F::Output>
+where
+    F: Future,
+{
+    use core::task::{Context, Poll, Waker};
+    match future.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+/// Every outcome the connection held back for want of room in the event
+/// queue reaches the host before the link's end: retained notifications, an
+/// encryption change, owed parameter updates and the outcome of the host's
+/// own parameter request, in this order.
+#[test]
+fn held_outcomes_reach_the_host_before_the_end_of_the_link() {
+    use core::pin::pin;
+
+    let lengths = Event::DataLength([27, 328, 27, 328]);
+    let encrypted = Event::Encryption { on: true, refresh: false, status: 0 };
+    let empty = Shared::new();
+    let mut link = connection();
+    link.encryption_change = Some((0, true, false));
+    link.notifications[0] = Some(lengths);
+    assert_eq!(poll_once(pin!(link.flush_after_disconnect(&empty))), Some(true));
+    assert!(link.encryption_change.is_none());
+    assert_eq!(empty.take_event(), Some(lengths));
+    assert_eq!(empty.take_event(), Some(encrypted));
+    assert_eq!(empty.take_event(), None);
+
+    // So does the outcome of the host's own parameter request that waited
+    // for room, after the parameter updates owed to it.
+    let mut asked = connection();
+    asked.param_status = Some(ERROR_UNSUPPORTED_FEATURE);
+    asked.updates_owed = (1, STATUS_SUCCESS, asked.current_params());
+    assert_eq!(poll_once(pin!(asked.flush_after_disconnect(&empty))), Some(true));
+    assert!(asked.param_status.is_none());
+    let params = asked.current_params();
+    assert_eq!(empty.take_event(), Some(Event::ParamsUpdated { params, status: STATUS_SUCCESS }));
+    assert_eq!(empty.take_event(), Some(Event::ParamsUpdated { params, status: ERROR_UNSUPPORTED_FEATURE }));
+    assert_eq!(empty.take_event(), None);
+
+    // With the queue full the flush waits for room, and the change still
+    // comes before the flush ends, after the retained notification.
+    let full = Shared::new();
+    fill(&full);
+    let mut refreshed = connection();
+    refreshed.encryption_change = Some((0, true, true));
+    refreshed.notifications[0] = Some(lengths);
+    let mut flush = pin!(refreshed.flush_after_disconnect(&full));
+    assert_eq!(poll_once(flush.as_mut()), None);
+    assert_eq!(full.take_event(), Some(Event::PayloadTimeout));
+    assert_eq!(poll_once(flush.as_mut()), None);
+    assert_eq!(full.take_event(), Some(Event::PayloadTimeout));
+    assert_eq!(poll_once(flush.as_mut()), Some(true));
+    let rest: Vec<Event> = from_fn(|| full.take_event()).collect();
+    assert_eq!(
+        rest.get(rest.len().saturating_sub(2)..),
+        Some(&[lengths, Event::Encryption { on: true, refresh: true, status: 0 }][..])
+    );
 }
 
 /// Whether the host's queue holds an encryption event.
