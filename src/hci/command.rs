@@ -340,16 +340,20 @@ impl Hci<'_> {
                 if !data.append(octets.get(..len).ok_or(INVALID_PARAMETERS)?) {
                     return Err(INVALID_PARAMETERS);
                 }
-                let enabled = self.state.lock(|state| {
+                let (enabled, directed) = self.state.lock(|state| {
                     if opcode == LE_SET_ADV_DATA {
                         state.adv_data = data;
                     } else {
                         state.scan_data = data;
                     }
-                    state.adv_enabled
+                    (state.adv_enabled, state.adv_params.is_some_and(|adv| adv.kind.is_directed()))
                 });
-                // Advertising that runs takes the new data at once.
-                Ok(done(opcode, if enabled { self.start_advertising() } else { SUCCESS }))
+                // Advertising that runs takes the new data at once. Directed
+                // advertising sends none, so it only keeps it, as Zephyr's
+                // ll_adv_data_set backs it up for ADV_DIRECT_IND (ull_adv.c):
+                // restarting it would also restart the 1.28 s of high duty
+                // cycle directed advertising (Core, Vol 6, Part B, 4.4.2.4.3).
+                Ok(done(opcode, if enabled && !directed { self.start_advertising() } else { SUCCESS }))
             },
             LE_SET_ADV_ENABLE => match params.u8()? {
                 0 => {
@@ -357,7 +361,17 @@ impl Hci<'_> {
                     self.state.lock(|state| state.adv_enabled = false);
                     Ok(done(opcode, SUCCESS))
                 },
-                1 => Ok(done(opcode, self.start_advertising())),
+                // Enabling advertising that runs succeeds and changes nothing,
+                // as in Zephyr's ll_adv_enable without
+                // CONFIG_BT_CTLR_ADV_ENABLE_STRICT (ull_adv.c): high duty
+                // cycle directed advertising keeps the 1.28 s it started with
+                // (Core, Vol 6, Part B, 4.4.2.4.3).
+                1 => {
+                    if self.state.lock(|state| state.adv_enabled) {
+                        return Ok(done(opcode, SUCCESS));
+                    }
+                    Ok(done(opcode, self.start_advertising()))
+                },
                 _ => Err(INVALID_PARAMETERS),
             },
             _ => Err(UNKNOWN_COMMAND),

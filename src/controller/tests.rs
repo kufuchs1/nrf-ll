@@ -11,7 +11,7 @@ fn the_task_s_copy_of_the_resolving_list_is_overwritten_after_its_pass() {
     }
     let Some(settings) = current.as_mut().map(Taken) else { return };
     // The pass reads the keys through it.
-    assert_eq!(settings.resolving.local_key(None), Some([0x22; 16]));
+    assert_eq!(settings.resolving.local_key(Peer::new([0; 6], false), false), Some([0x22; 16]));
     drop(settings);
     assert!(current.is_some_and(|left| left.resolving.is_empty()));
 }

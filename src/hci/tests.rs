@@ -11,8 +11,6 @@ use crate::{
     pdu::{Llid, Peer},
 };
 use alloc::{sync::Arc, task::Wake};
-#[cfg(feature = "extended-advertising")]
-use bt_hci::cmd::le::LeSetAdvEnable;
 use bt_hci::{
     ControllerToHostPacket,
     cmd::{
@@ -24,6 +22,7 @@ use bt_hci::{
             LeLongTermKeyRequestReply,
             LeReadBufferSize,
             LeReadLocalSupportedFeatures,
+            LeSetAdvEnable,
             LeSetEventMask,
             LeSetScanEnable,
         },
@@ -41,6 +40,11 @@ use bt_hci::{
         LeEventMask,
         Status,
     },
+};
+#[cfg(not(feature = "extended-advertising"))]
+use bt_hci::{
+    cmd::le::{LeSetAdvData, LeSetAdvParams, LeSetRandomAddr},
+    param::{AdvChannelMap, AdvFilterPolicy, AdvKind},
 };
 use core::{
     future::Future,
@@ -531,4 +535,37 @@ fn a_reset_clears_the_masks_and_the_link() {
     assert_eq!(status_of(&hci, &SetEventMask::new(EventMask::new().enable_le_meta(true))), Some(SUCCESS));
     connect(&shared);
     assert_eq!(event_head(&hci).map(|(code, head)| (code, head[0])), Some((0x3E, 0x01)));
+}
+
+#[cfg(not(feature = "extended-advertising"))]
+#[test]
+fn enabling_again_or_new_data_leaves_high_duty_directed_advertising_as_it_started() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    assert_eq!(status_of(&hci, &LeSetRandomAddr::new(BdAddr::new([1, 2, 3, 4, 5, 0xC6]))), Some(SUCCESS));
+    let params = LeSetAdvParams::new(
+        Duration::from_u16(0),
+        Duration::from_u16(0),
+        AdvKind::AdvDirectIndHigh,
+        AddrKind::RANDOM,
+        AddrKind::PUBLIC,
+        BdAddr::new([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]),
+        AdvChannelMap::ALL,
+        AdvFilterPolicy::Unfiltered,
+    );
+    assert_eq!(status_of(&hci, &params), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &LeSetAdvEnable::new(true)), Some(SUCCESS));
+    // The link layer task starts the 1.28 s when it takes the advertising,
+    // and starts them again whenever the settings change.
+    assert_eq!(poll_once(shared.changed()), Some(()));
+    // Neither enabling it again nor data it does not send changes them, so
+    // the Advertising Timeout still comes 1.28 s after the first enable.
+    assert_eq!(status_of(&hci, &LeSetAdvEnable::new(true)), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &LeSetAdvData::new(3, [2; 31])), Some(SUCCESS));
+    assert_eq!(poll_once(shared.changed()), None);
+    assert!(shared.advertising().is_some_and(|settings| settings.kind.is_high_duty()));
+    // Once disabled, enabling starts it anew.
+    assert_eq!(status_of(&hci, &LeSetAdvEnable::new(false)), Some(SUCCESS));
+    assert_eq!(status_of(&hci, &LeSetAdvEnable::new(true)), Some(SUCCESS));
+    assert_eq!(poll_once(shared.changed()), Some(()));
 }

@@ -938,3 +938,134 @@ fn directed_advertising_from_a_private_address_targets_a_new_address_of_the_peer
     }
     assert_eq!(draws.get(), 2, "no random bytes are needed");
 }
+
+#[test]
+fn a_listed_peer_added_again_keeps_its_entry_or_is_refused() {
+    let shared = Shared::new();
+    let link = Link::new(&shared);
+    let peer = Peer::new([1; 6], false);
+    // Whether a connection request from the peer's identity address is
+    // accepted with address resolution: only in device privacy.
+    let device_privacy = || {
+        shared.state.lock(|state| {
+            let mut settings = state.adv;
+            settings.resolution_enabled = true;
+            settings.accepts_connection_with(peer, |_, _| false)
+        })
+    };
+    assert_eq!(link.add_peer(peer, [0x11; 16], [0x22; 16]), Ok(()));
+    assert!(!device_privacy());
+    assert_eq!(link.set_privacy_mode(peer, true), Ok(()));
+    // The same keys again: success, and device privacy stays.
+    assert_eq!(link.add_peer(peer, [0x11; 16], [0x22; 16]), Ok(()));
+    assert!(device_privacy());
+    // Other keys for it, or its key under another identity: refused.
+    assert_eq!(link.add_peer(peer, [0x33; 16], [0x22; 16]), Err(Error::Invalid));
+    assert_eq!(link.add_peer(peer, [0x11; 16], [0x44; 16]), Err(Error::Invalid));
+    assert_eq!(link.add_peer(Peer::new([2; 6], false), [0x11; 16], [0x55; 16]), Err(Error::Invalid));
+    // A zero key is no identity's own.
+    assert_eq!(link.add_peer(Peer::new([3; 6], false), [0; 16], [0x22; 16]), Ok(()));
+    assert!(device_privacy());
+}
+
+#[test]
+fn advertising_whose_local_key_the_host_removed_moves_to_the_identity_address() {
+    let shared = Shared::new();
+    let link = Link::new(&shared);
+    let peer = Peer::new([1; 6], false);
+    let identity = Peer::new([1, 2, 3, 4, 5, 0xC6], true);
+    let private = Peer::new([1, 2, 3, 4, 5, 0x40], true);
+    assert_eq!(link.set_identity(identity.address), Ok(()));
+    let params = AdvParams::new(Kind::ConnectableUndirected).interval(0x0030);
+    for clear in [false, true] {
+        link.stop_advertising();
+        assert_eq!(link.add_peer(peer, [0x11; 16], [0x22; 16]), Ok(()));
+        assert_eq!(link.advertise(&params, &[], &[]), Ok(()));
+        // Running from the private address made with the key, as
+        // `Link::advertise` with `AdvParams::private` leaves it.
+        shared.state.lock(|state| {
+            state.private_address = Some((private, [0x22; 16], Instant::from_secs(900)));
+            state.adv.private = true;
+            state.adv.set_own(private);
+        });
+        if clear {
+            assert_eq!(link.clear_peers(), Ok(()));
+        } else {
+            assert_eq!(link.remove_peer(peer), Ok(()));
+        }
+        // No key is left to make or time an address with.
+        shared.refresh_private_address_with(|| Instant::from_ticks(0), |_| private);
+        shared.state.lock(|state| assert_eq!(state.adv.own, state.adv.address));
+        assert_eq!(assert_some!(shared.advertising()).own, identity);
+    }
+}
+
+#[cfg(feature = "directed-advertising")]
+#[test]
+fn the_target_of_directed_advertising_moves_on_with_our_private_address() {
+    use crate::crypto::resolves_with;
+    use core::cell::Cell;
+
+    let shared = Shared::new();
+    let link = Link::new(&shared);
+    let local_irk = [0x5A; 16];
+    let central = Peer::new([1, 2, 3, 4, 5, 6], false);
+    let keyless = Peer::new([7; 6], false);
+    let unknown_local = Peer::new([8; 6], false);
+    assert_eq!(link.set_identity([1, 2, 3, 4, 5, 0xC6]), Ok(()));
+    assert_eq!(link.add_peer(central, SAMPLE_IRK, local_irk), Ok(()));
+    assert_eq!(link.add_peer(keyless, [0; 16], local_irk), Ok(()));
+    let params = AdvParams::new(DIRECTED).interval(0x0030).peer(central);
+    assert_eq!(link.advertise(&params, &[], &[]), Ok(()));
+    let (first_own, first_target) = (Peer::new([1; 6], true), Peer::new([2; 6], true));
+    shared.state.lock(|state| {
+        state.adv.private = true;
+        state.adv.set_own(first_own);
+        state.adv.set_target(first_target);
+    });
+    let draws = Cell::new(0_u8);
+    let make = |key| {
+        draws.set(draws.get().strict_add(1));
+        new_private_address(key, |bytes: &mut [u8]| bytes.fill(draws.get()), software)
+    };
+    let seconds = Cell::new(10_u64);
+    let now = || Instant::from_secs(seconds.get());
+    let addresses = || shared.state.lock(|state| (state.adv.own, state.adv.target));
+    // Our first private address: a new target with it, of the central's key.
+    shared.refresh_private_address_with(now, make);
+    let (own, target) = addresses();
+    assert!(own != first_own && resolves_with(local_irk, own.address, software));
+    assert!(target != first_target && target.random && resolves_with(SAMPLE_IRK, target.address, software));
+    // Both stay until our address expires, then move on together.
+    seconds.set(10 + PRIVATE_ADDRESS_TIMEOUT.as_secs() - 1);
+    shared.refresh_private_address_with(now, make);
+    assert_eq!(addresses(), (own, target));
+    seconds.set(10 + PRIVATE_ADDRESS_TIMEOUT.as_secs());
+    shared.refresh_private_address_with(now, make);
+    let (next_own, next_target) = addresses();
+    assert!(next_own != own && resolves_with(local_irk, next_own.address, software));
+    assert!(next_target != target && resolves_with(SAMPLE_IRK, next_target.address, software));
+    // A peer without a key in the list keeps its identity as the target.
+    shared.state.lock(|state| {
+        state.adv.peer = keyless;
+        state.forget_address();
+    });
+    shared.refresh_private_address_with(now, make);
+    assert_eq!(addresses().1, keyless);
+    // From our identity address, for want of a local key, the central's
+    // address moves on at the private address timeout from the first pass.
+    assert_eq!(link.clear_peers(), Ok(()));
+    assert_eq!(link.add_peer(central, SAMPLE_IRK, [0; 16]), Ok(()));
+    assert_eq!(link.add_peer(unknown_local, [0x77; 16], [0; 16]), Ok(()));
+    shared.state.lock(|state| state.adv.peer = central);
+    shared.refresh_private_address_with(now, make);
+    let (identity, timed) = addresses();
+    assert!(identity == Peer::new([1, 2, 3, 4, 5, 0xC6], true) && resolves_with(SAMPLE_IRK, timed.address, software));
+    seconds.set(seconds.get() + PRIVATE_ADDRESS_TIMEOUT.as_secs() - 1);
+    shared.refresh_private_address_with(now, make);
+    assert_eq!(addresses(), (identity, timed));
+    seconds.set(seconds.get() + 1);
+    shared.refresh_private_address_with(now, make);
+    let (still, renewed) = addresses();
+    assert!(still == identity && renewed != timed && resolves_with(SAMPLE_IRK, renewed.address, software));
+}

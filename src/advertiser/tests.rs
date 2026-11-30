@@ -157,3 +157,22 @@ fn new_keys_for_a_listed_peer_start_it_in_network_privacy() {
     assert!(list.set_mode(CENTRAL, true));
     assert!(list.accepts_identity(CENTRAL));
 }
+
+#[test]
+fn the_peer_the_host_names_selects_the_local_key() {
+    let other = Peer::new([7, 8, 9, 10, 11, 12], true);
+    let unlisted = Peer::new([0; 6], false);
+    let mut list = ResolvingList::new();
+    assert!(list.add_keys(CENTRAL, SAMPLE_IRK, LOCAL_IRK));
+    assert!(list.add_keys(other, [0x77; 16], [0x66; 16]));
+    // The second peer's own key, not the first entry's, either way.
+    assert_eq!(list.local_key(other, false), Some([0x66; 16]));
+    assert_eq!(list.local_key(other, true), Some([0x66; 16]));
+    // An unlisted peer: undirected advertising takes the first local key,
+    // directed advertising none.
+    assert_eq!(list.local_key(unlisted, false), Some(LOCAL_IRK));
+    assert_eq!(list.local_key(unlisted, true), None);
+    // A listed peer without a local key: the identity address.
+    assert!(list.add_keys(other, [0x77; 16], [0; 16]));
+    assert_eq!(list.local_key(other, false), None);
+}

@@ -136,6 +136,9 @@ Behaviour worth knowing:
   connection complete event the host masked is never reported, nor its data or its end.
 - **Encryption Change** is always the first version, as Zephyr's controller sends it, also when the host unmasks the
   second: it would add only the key size, which is always 16 octets here, and TrouBLE handles the first alone.
+- **Legacy advertising** enabled again while it runs succeeds and changes nothing, as in Zephyr's controller. New
+  advertising or scan response data during directed advertising is only kept, as `ADV_DIRECT_IND` carries none: high
+  duty cycle directed advertising still ends 1.28 s after it was enabled, with Advertising Timeout (0x3C).
 - **Extended advertising** has one set: connectable undirected, or connectable directed at low duty cycle, without scan
   response data. A duration or a maximum number of events is refused with 0x11, as the link layer advertises until a
   central connects or the host stops it. Beside it the legacy advertising commands get Command Disallowed (0x0C), as
@@ -175,8 +178,14 @@ The link layer's security does not depend on the host, and the transport keeps i
   from: no software generator and no seed in between. AES, AES-CMAC and P-256 stay with a software driver such as
   embassy-crypto-rustcrypto, since the ECB has no decryption.
 - **Privacy.** Resolvable private addresses from the identity resolving key in the resolving list, renewed at the
-  timeout the host sets, also while advertising runs; the central's resolvable private address is resolved for the
-  filter accept list, directed advertising and the connection complete event.
+  timeout the host sets, also while advertising runs, together with the target of directed advertising; the central's
+  resolvable private address is resolved for the filter accept list, directed advertising and the connection complete
+  event. The local key is that of the peer the advertising parameters name, and without one the identity address goes
+  on air. Where they name no listed peer, as TrouBLE's zero address does, undirected advertising takes the first local
+  key in the list rather than the identity address, a deliberate deviation for hosts that give every peer the same
+  key. Advertising whose local key the host removes moves to the identity address. A peer added again with the same
+  keys keeps its entry and privacy mode; with other keys, or with another peer's identity resolving key, it is refused
+  with Invalid HCI Command Parameters (0x12).
 
 What stays the host's job: pairing, bonding and their policy. TrouBLE's security manager handles LE Secure
 Connections; limits on repeated pairing attempts, bond storage and the Service Changed and ATT timeouts are on the

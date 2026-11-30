@@ -132,7 +132,8 @@ pub struct Settings {
     /// The target on air of directed advertising: [`Self::peer`], or with a
     /// private address and the peer's key in [`Self::resolving`] a
     /// resolvable private address made with that key when the advertising
-    /// starts.
+    /// starts, and renewed with our own private address or, while our
+    /// address on air is the identity, at the private address timeout.
     #[cfg(feature = "directed-advertising")]
     pub target:             Peer,
 }
@@ -237,6 +238,20 @@ impl Settings {
     /// one.
     #[inline]
     pub const fn set_own(&mut self, own: Peer) { variant::set_own(self, own); }
+
+    /// Sets the target on air of directed advertising. With extended
+    /// advertising, a new one waits for the renewal of the advertising set
+    /// (`Settings::stale`), as a new own address does, so that the ADI does
+    /// not link it to the old one.
+    #[cfg(feature = "directed-advertising")]
+    #[inline]
+    pub const fn set_target(&mut self, target: Peer) {
+        #[cfg(feature = "extended-advertising")]
+        if target != self.target {
+            self.stale = true;
+        }
+        self.target = target;
+    }
 
     /// The target on air of directed advertising: see [`Self::target`].
     #[cfg(feature = "directed-advertising")]

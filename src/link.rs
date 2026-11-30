@@ -836,6 +836,11 @@ struct HostState {
     sent:             u32,
     /// Data length new links start with: payload octets and time.
     suggested_length: [u16; 2],
+    /// When the target of directed advertising is due for renewal while our
+    /// own address on air is no resolvable private address, which would
+    /// renew it: `None` until the advertising's first pass times it.
+    #[cfg(feature = "directed-advertising")]
+    target_expires:   Option<Instant>,
 }
 
 impl HostState {
@@ -902,6 +907,8 @@ impl HostState {
             remote_features: 0,
             sent: 0,
             suggested_length: LENGTH_DEFAULT,
+            #[cfg(feature = "directed-advertising")]
+            target_expires: None,
         }
     }
 }
@@ -1039,11 +1046,27 @@ impl Shared {
         self.directed_target_with(settings, rng::fill, crypto::encrypt_block)
     }
 
-    /// [`Self::directed_target`], with `fill` drawing the random part and
-    /// `encrypt` running AES-128. The key is read under the lock, and the
-    /// random bytes and the AES come outside it. The key's copy read here
-    /// is overwritten afterwards; the AES works on copies of its own, and the
-    /// resolving list keeps the key in memory anyway.
+    /// [`Self::directed_target`], with `make` making a resolvable private
+    /// address with the peer's key. The key is read under the lock, and the
+    /// address is made outside it. The key's copy read here is overwritten
+    /// afterwards; the AES works on copies of its own, and the resolving list
+    /// keeps the key in memory anyway.
+    #[cfg(feature = "directed-advertising")]
+    fn directed_target_by<Make>(&self, (private, kind, peer): (bool, Kind, Peer), make: Make) -> Peer
+    where
+        Make: FnOnce([u8; 16]) -> Peer,
+    {
+        let mut key = (private && kind.is_directed())
+            .then(|| self.state.lock(|state| state.adv.resolving.peer_key(peer)))
+            .flatten();
+        let Some(irk) = key.as_mut() else { return peer };
+        let target = make(*irk);
+        crypto::wipe(irk);
+        target
+    }
+
+    /// [`Self::directed_target_by`], with `fill` drawing the random part and
+    /// `encrypt` running AES-128.
     #[cfg(feature = "directed-advertising")]
     fn directed_target_with<Fill, Encrypt>(
         &self,
@@ -1055,13 +1078,7 @@ impl Shared {
         Fill: FnOnce(&mut [u8]),
         Encrypt: FnOnce([u8; 16], [u8; 16]) -> [u8; 16],
     {
-        let mut key = (private && kind.is_directed())
-            .then(|| self.state.lock(|state| state.adv.resolving.peer_key(peer)))
-            .flatten();
-        let Some(irk) = key.as_mut() else { return peer };
-        let target = new_private_address(*irk, fill, encrypt);
-        crypto::wipe(irk);
-        target
+        self.directed_target_by((private, kind, peer), |irk| new_private_address(irk, fill, encrypt))
     }
 
     /// Ends a central's connection parameter request the host was asked
@@ -1115,15 +1132,25 @@ impl Shared {
     /// host, and whichever address is cached last is the one advertising
     /// moves to at its next event.
     fn own_address(&self, private_key: Option<[u8; 16]>) -> Peer {
+        self.own_address_with(private_key, Instant::now, made_private_address)
+    }
+
+    /// [`Self::own_address`], with `now` reading the time, only with a key,
+    /// and `make` making a resolvable private address with a key.
+    fn own_address_with<Now, Make>(&self, private_key: Option<[u8; 16]>, now: Now, make: Make) -> Peer
+    where
+        Now: FnOnce() -> Instant,
+        Make: FnOnce([u8; 16]) -> Peer,
+    {
         let (fallback, lifetime) = self.state.lock(|state| (state.adv.address, state.private_timeout));
         let Some(key) = private_key else { return fallback };
-        let now = Instant::now();
-        if let Some(address) = self.state.lock(|state| state.cached_address(key, now)) {
+        let at = now();
+        if let Some(address) = self.state.lock(|state| state.cached_address(key, at)) {
             return address;
         }
-        let address = new_private_address(key, rng::fill, crypto::encrypt_block);
+        let address = make(key);
         self.state.lock(|state| {
-            state.private_address = Some((address, key, now.saturating_add(lifetime)));
+            state.private_address = Some((address, key, at.saturating_add(lifetime)));
         });
         address
     }
@@ -1161,7 +1188,7 @@ impl Shared {
     fn private_key(&self) -> Option<[u8; 16]> {
         self.state.lock(|state| {
             let adv = &state.adv;
-            adv.resolving.local_key(adv.kind.is_directed().then_some(adv.peer)).filter(|_| adv.private)
+            adv.resolving.local_key(adv.peer, adv.kind.is_directed()).filter(|_| adv.private)
         })
     }
 
@@ -1190,16 +1217,88 @@ impl Shared {
 
     /// Moves running advertising to a new resolvable private address once
     /// the current one expired, so a device that advertises for long cannot
-    /// be followed by its address. The target of directed advertising stays
-    /// as [`Link::advertise`] made it. Call it before each advertising event,
+    /// be followed by its address. With the feature `directed-advertising`,
+    /// the target of directed advertising from a private address moves on
+    /// with it, as Zephyr's `ull_filter_rpa_update` renews the peer's address
+    /// with ours and `rpa_adv_refresh` rewrites both (`ull_filter.c`), or at
+    /// the private address timeout while our address on air is the identity
+    /// (Core, Vol 6, Part B, 6.1). Advertising whose local key the host
+    /// removed moves to the identity address, as without a key in the
+    /// resolving list (Core, Vol 4, Part E, 7.8.5), rather than keep its last
+    /// private address for good. Call it before each advertising event,
     /// outside radio events.
     pub(crate) fn refresh_private_address(&self) {
-        let enabled = self.state.lock(|state| state.adv_enabled);
-        let Some(mut key) = self.private_key().filter(|_| enabled) else { return };
-        let address = self.own_address(Some(key));
-        crypto::wipe(&mut key);
+        self.refresh_private_address_with(Instant::now, made_private_address);
+    }
+
+    /// [`Self::refresh_private_address`], with `now` reading the time and
+    /// `make` making a resolvable private address with a key, each only
+    /// when needed.
+    fn refresh_private_address_with<Now, Make>(&self, now: Now, mut make: Make)
+    where
+        Now: Fn() -> Instant,
+        Make: FnMut([u8; 16]) -> Peer,
+    {
+        if !self.state.lock(|state| state.adv_enabled) {
+            return;
+        }
+        let mut key = self.private_key();
+        #[cfg(feature = "directed-advertising")]
+        let identity = key.is_none();
+        let address = self.own_address_with(key, &now, &mut make);
+        if let Some(octets) = key.as_mut() {
+            crypto::wipe(octets);
+        }
+        // The target moves on with our address. While our address on air is
+        // the identity, it moves on at the private address timeout, which
+        // starts with the advertising's first pass here.
+        #[cfg(feature = "directed-advertising")]
+        let (current, moves, expires, lifetime) = self.state.lock(|state| {
+            let adv = &state.adv;
+            let directed = state.adv_enabled && adv.private && adv.kind.is_directed();
+            (
+                directed.then_some((adv.private, adv.kind, adv.peer)),
+                adv.own != address,
+                state.target_expires,
+                state.private_timeout,
+            )
+        });
+        #[cfg(feature = "directed-advertising")]
+        let (renew, timed) = match current {
+            Some(settings) if identity => {
+                let present = now();
+                let renew = moves || expires.is_some_and(|at| present.as_ticks() >= at.as_ticks());
+                let timed = renew || expires.is_none();
+                (renew.then_some(settings), timed.then_some((settings, present.saturating_add(lifetime))))
+            },
+            Some(settings) => (moves.then_some(settings), None),
+            None => (None, None),
+        };
+        // The new target comes outside the critical section, as in
+        // `Link::advertise`.
+        #[cfg(feature = "directed-advertising")]
+        let renewed = renew.map(|settings| (settings, self.directed_target_by(settings, &mut make)));
         self.state.lock(|state| {
-            if state.adv_enabled && state.adv.private && state.adv.own != address {
+            if !state.adv_enabled || !state.adv.private {
+                return;
+            }
+            // Both addresses change in one critical section, so that the
+            // renewal of an extended advertising set covers them together.
+            #[cfg(feature = "directed-advertising")]
+            {
+                let running = (state.adv.private, state.adv.kind, state.adv.peer);
+                if let Some((settings, target)) = renewed
+                    && settings == running
+                {
+                    state.adv.set_target(target);
+                }
+                if let Some((settings, at)) = timed
+                    && settings == running
+                {
+                    state.target_expires = Some(at);
+                }
+            }
+            if state.adv.own != address {
                 state.adv.set_own(address);
                 info!("new private address");
             }
@@ -1517,19 +1616,29 @@ impl<'shared> Link<'shared> {
     #[must_use = "the count is only read"]
     pub fn acked(&self) -> u32 { self.shared.state.lock(|state| state.acked) }
 
-    /// Adds a peer to the resolving list, or replaces its keys: its
-    /// identity, its identity resolving key, which may be zero, and our
-    /// local identity resolving key, which gives our resolvable private
-    /// addresses and may be zero too. The peer's privacy mode is network
-    /// privacy until [`Self::set_privacy_mode`] changes it.
+    /// Adds a peer to the resolving list: its identity, its identity
+    /// resolving key, which may be zero, and our local identity resolving
+    /// key, which gives our resolvable private addresses and may be zero too.
+    /// The peer's privacy mode is network privacy until
+    /// [`Self::set_privacy_mode`] changes it. Adding a listed peer again with
+    /// the same keys succeeds and changes nothing, its privacy mode included
+    /// (Core, Vol 4, Part E, 7.8.38).
     ///
     /// # Errors
     ///
     /// [`Error::Disallowed`] while advertising resolves addresses,
+    /// [`Error::Invalid`] if the peer is listed with other keys or another
+    /// peer has the same non-zero identity resolving key, as Zephyr's
+    /// `ll_rl_add` refuses a listed identity (`ull_filter.c`),
     /// [`Error::Full`] if the list is full.
     #[inline]
     pub fn add_peer(&self, identity: Peer, peer_irk: [u8; 16], local_irk: [u8; 16]) -> Result<(), Error> {
         self.check_resolving_change()?;
+        match self.shared.state.lock(|state| state.adv.resolving.duplicate(identity, peer_irk, local_irk)) {
+            Some(true) => return Ok(()),
+            Some(false) => return Err(Error::Invalid),
+            None => {},
+        }
         if !self.shared.state.lock(|state| state.adv.resolving.can_add(identity)) {
             return Err(Error::Full);
         }
@@ -1562,12 +1671,10 @@ impl<'shared> Link<'shared> {
     /// Vol 6, Part B, 6.2.2), which only a central that resolves addresses
     /// in its controller recognizes; a connection request is still checked
     /// against the peer's identity, and its own private addresses resolve to
-    /// it. The target is made here and kept while the advertising runs: our
-    /// own private address moves on when the private address timeout expires,
-    /// the target does not (Core, Vol 6, Part B, 6.1 asks for both). The
-    /// host's directed phases last at most 1.28 s and each makes a new one;
-    /// a caller that directs for longer than the timeout calls this again to
-    /// renew it.
+    /// it. The target is made here, and renewed while the advertising runs
+    /// together with our own private address when the private address
+    /// timeout expires, or at that timeout while our address on air is the
+    /// identity (Core, Vol 6, Part B, 6.1).
     ///
     /// # Errors
     ///
@@ -1616,15 +1723,14 @@ impl<'shared> Link<'shared> {
         let mut key = params
             .private
             .then(|| {
-                self.shared
-                    .state
-                    .lock(|state| state.adv.resolving.local_key(params.kind.is_directed().then_some(params.peer)))
+                self.shared.state.lock(|state| state.adv.resolving.local_key(params.peer, params.kind.is_directed()))
             })
             .flatten();
         let addresses = on_air(key);
         if let Some(octets) = key.as_mut() {
             crypto::wipe(octets);
         }
+
         let result = self.shared.state.lock(|state| {
             if state.connected {
                 return Err(Error::Disallowed);
@@ -1639,6 +1745,7 @@ impl<'shared> Link<'shared> {
             settings.peer = params.peer;
             #[cfg(feature = "directed-advertising")]
             settings.target.clone_from(&addresses.target);
+
             settings.channel_map = params.channel_map;
             settings.filter_policy = params.filter_policy;
             #[cfg(feature = "extended-advertising")]
@@ -1648,6 +1755,10 @@ impl<'shared> Link<'shared> {
             #[cfg(all(feature = "extended-advertising", feature = "coded-phy"))]
             fit_interval(settings);
             settings.own = addresses.own;
+            // The target's own timeout, for advertising from the identity
+            // address, starts with the link layer's first pass.
+            #[cfg(feature = "directed-advertising")]
+            state.target_expires.take();
             state.adv_enabled = true;
             Ok(())
         });
@@ -2350,6 +2461,10 @@ fn phy_preferences(tx: Option<u8>, rx: Option<u8>) -> Result<[u8; 2], Error> {
     };
     Ok([check(tx)?, check(rx)?])
 }
+
+/// A new resolvable private address made with `key`, from the RNG and the
+/// ECB.
+fn made_private_address(key: [u8; 16]) -> Peer { new_private_address(key, rng::fill, crypto::encrypt_block) }
 
 /// A new resolvable private address of the identity resolving key `key`
 /// (Core, Vol 6, Part B, 1.3.2.2), its random part drawn with `fill` and its

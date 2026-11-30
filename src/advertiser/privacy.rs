@@ -119,6 +119,19 @@ impl ResolvingList {
         }
     }
 
+    /// How adding `identity` with the keys `irk` and `local` meets the list:
+    /// `Some(true)` if it is listed with exactly these keys, `Some(false)` if
+    /// it is listed with other keys or another identity has the non-zero key
+    /// `irk` (Core, Vol 4, Part E, 7.8.38: Invalid HCI Command Parameters
+    /// should be returned), `None` if it is new.
+    pub(crate) fn duplicate(&self, identity: Peer, irk: [u8; 16], local: [u8; 16]) -> Option<bool> {
+        let mut listed = self.entries.iter().flatten();
+        if let Some(entry) = listed.clone().find(|entry| entry.peer == identity) {
+            return Some(entry.irk == irk && entry.local == local);
+        }
+        listed.any(|entry| irk != [0; 16] && entry.irk == irk).then_some(false)
+    }
+
     /// Overwrites the key in `slot` and empties it.
     fn forget(slot: &mut Option<ResolvingEntry>) {
         if let Some(entry) = slot.as_mut() {
@@ -149,15 +162,26 @@ impl ResolvingList {
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool { self.entries.iter().all(Option::is_none) }
 
-    /// Local key associated with the directed peer or first listed peer.
+    /// Local key of the resolvable private address that advertising to or
+    /// for `peer`, directed if `directed`, uses: that of `peer`'s entry, or
+    /// none if its entry has no local key, so that the identity address is
+    /// used (Core, Vol 4, Part E, 7.8.5; Zephyr's `ll_adv_enable` finds the
+    /// entry with `ull_filter_rl_find`, and `adva_update` takes its RPA only if
+    /// it has a local key, `ull_adv.c`). Where `peer` is not listed, directed
+    /// advertising uses no key, and undirected advertising that of the first
+    /// entry with one. That is a deliberate deviation for hosts such as
+    /// `TrouBLE`, which name no peer (the zero public address) and give
+    /// every entry the same local key; the specification would use the
+    /// identity address.
     #[inline]
     #[must_use = "the key is only read"]
-    pub fn local_key(&self, peer: Option<Peer>) -> Option<[u8; 16]> {
-        self.entries
-            .iter()
-            .flatten()
-            .find(|entry| peer.is_none_or(|target| target == entry.peer) && entry.local != [0; 16])
-            .map(|entry| entry.local)
+    pub fn local_key(&self, peer: Peer, directed: bool) -> Option<[u8; 16]> {
+        let mut listed = self.entries.iter().flatten();
+        match listed.clone().find(|entry| entry.peer == peer) {
+            Some(entry) => (entry.local != [0; 16]).then_some(entry.local),
+            None if !directed => listed.find(|entry| entry.local != [0; 16]).map(|entry| entry.local),
+            None => None,
+        }
     }
 
     /// An empty list.
