@@ -522,8 +522,8 @@ impl<'shared> Hci<'shared> {
                 Some(ready)
             });
             if let Some(acl) = ready {
-                if let Some(output) = self.received(acl) {
-                    return Some(output);
+                if let Some(handle) = self.reported_handle() {
+                    return Some(Output::Acl(acl, handle));
                 }
                 continue;
             }
@@ -580,11 +580,10 @@ impl<'shared> Hci<'shared> {
         self.next_ordered()
     }
 
-    /// The ACL packet of a received fragment, if the host knows of its link.
-    fn received(&self, acl: AclIn) -> Option<Output> {
-        let handle =
-            self.state.lock(|state| state.link.filter(|current| current.reported).map(|current| current.handle))?;
-        Some(Output::Acl(acl, handle))
+    /// The handle of the link received data belongs to, if the host knows of
+    /// it.
+    fn reported_handle(&self) -> Option<u16> {
+        self.state.lock(|state| state.link.filter(|current| current.reported).map(|current| current.handle))
     }
 
     /// Clears the state after a reset: masks, advertising, the link.

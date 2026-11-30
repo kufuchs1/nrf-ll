@@ -1,0 +1,117 @@
+[package]
+name = "trouble-peripheral"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "A TrouBLE GATT peripheral with LE Secure Connections on nrf-ll"
+
+[features]
+default = ["nrf52832"]
+nrf52832 = ["nrf-ll/nrf52832", "embassy-nrf/nrf52832"]
+nrf52833 = ["nrf-ll/nrf52833", "embassy-nrf/nrf52833"]
+
+[dependencies]
+nrf-ll = { path = "../..", default-features = false, features = ["defmt", "embassy-crypto"] }
+bt-hci = { git = "https://github.com/embassy-rs/bt-hci", branch = "main", features = ["defmt"] }
+trouble-host = { git = "https://github.com/embassy-rs/trouble", branch = "main", default-features = false, features = [
+    "defmt",
+    "derive",
+    "gatt",
+    "peripheral",
+    "security",
+    "default-packet-pool",
+] }
+# AES, AES-CMAC and P-256 for the security manager in software; the random
+# numbers come from the link layer's hardware generator (nrf-ll's feature
+# `embassy-crypto`).
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", features = [
+    "embassy-crypto-aes128-ecb",
+    "embassy-crypto-aes128-cmac",
+    "embassy-crypto-p256-ecdh",
+] }
+cortex-m = { git = "https://github.com/rust-embedded/cortex-m", branch = "main", features = ["critical-section-single-core"] }
+cortex-m-rt = { git = "https://github.com/rust-embedded/cortex-m", branch = "main" }
+defmt = { git = "https://github.com/knurling-rs/defmt", branch = "main", version = "1" }
+defmt-rtt = { git = "https://github.com/knurling-rs/defmt", branch = "main" }
+panic-probe = { git = "https://github.com/knurling-rs/defmt", branch = "main", features = ["print-defmt"] }
+embassy-executor = { git = "https://github.com/embassy-rs/embassy", branch = "main", features = [
+    "platform-cortex-m",
+    "executor-thread",
+    "executor-interrupt",
+    "defmt",
+] }
+embassy-futures = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embassy-nrf = { git = "https://github.com/embassy-rs/embassy", branch = "main", features = [
+    "defmt",
+    "time-driver-rtc1",
+    "unstable-pac",
+    "rt",
+] }
+embassy-time = { git = "https://github.com/embassy-rs/embassy", branch = "main", features = ["defmt", "tick-hz-32_768"] }
+
+static_cell = "2"
+
+[profile.release]
+debug = 2
+lto = true
+opt-level = "s"
+codegen-units = 1
+
+[patch.crates-io]
+defmt-rtt = { git = "https://github.com/knurling-rs/defmt", branch = "main" }
+panic-probe = { git = "https://github.com/knurling-rs/defmt", branch = "main" }
+embassy-executor = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embassy-executor-macros = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embassy-executor-timer-queue = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embassy-hal-internal = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+bt-hci = { git = "https://github.com/embassy-rs/bt-hci", branch = "main" }
+bt-hci-transport = { git = "https://github.com/embassy-rs/bt-hci", branch = "main" }
+embassy-embedded-hal = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embassy-futures = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embassy-nrf = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embassy-sync = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embassy-time = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embassy-time-driver = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embassy-time-queue-utils = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+mutex-traits = { git = "https://github.com/tosc-rs/scoped-mutex", branch = "main" }
+cipher = { git = "https://github.com/RustCrypto/traits", branch = "master" }
+crypto-common = { git = "https://github.com/RustCrypto/traits", branch = "master" }
+aes = { git = "https://github.com/RustCrypto/block-ciphers", branch = "master" }
+hybrid-array = { git = "https://github.com/RustCrypto/hybrid-array", branch = "master" }
+cpubits = { git = "https://github.com/RustCrypto/utils", branch = "master" }
+cpufeatures = { git = "https://github.com/RustCrypto/utils", branch = "master" }
+inout = { git = "https://github.com/RustCrypto/utils", branch = "master" }
+rand_core = { git = "https://github.com/rust-random/rand_core", branch = "master" }
+typenum = { git = "https://github.com/paholg/typenum", branch = "main" }
+cortex-m = { git = "https://github.com/rust-embedded/cortex-m", branch = "main" }
+cortex-m-macros = { git = "https://github.com/rust-embedded/cortex-m", branch = "main" }
+cortex-m-rt = { git = "https://github.com/rust-embedded/cortex-m", branch = "main" }
+cortex-m-rt-macros = { git = "https://github.com/rust-embedded/cortex-m", branch = "main" }
+critical-section = { git = "https://github.com/rust-embedded/critical-section", branch = "main" }
+embedded-hal = { git = "https://github.com/rust-embedded/embedded-hal", branch = "master" }
+embedded-hal-async = { git = "https://github.com/rust-embedded/embedded-hal", branch = "master" }
+embedded-io = { git = "https://github.com/rust-embedded/embedded-hal", branch = "master" }
+embedded-io-async = { git = "https://github.com/rust-embedded/embedded-hal", branch = "master" }
+heapless = { git = "https://github.com/rust-embedded/heapless", branch = "main" }
+nb = { git = "https://github.com/rust-embedded/nb", branch = "master" }
+volatile-register = { git = "https://github.com/rust-embedded/volatile-register", branch = "master" }
+vcell = { git = "https://github.com/japaric/vcell", branch = "master" }
+embedded-storage = { git = "https://github.com/rust-embedded-community/embedded-storage", branch = "master" }
+embedded-storage-async = { git = "https://github.com/rust-embedded-community/embedded-storage", branch = "master" }
+defmt = { git = "https://github.com/knurling-rs/defmt", branch = "main", version = "1" }
+defmt-macros = { git = "https://github.com/knurling-rs/defmt", branch = "main" }
+defmt-parser = { git = "https://github.com/knurling-rs/defmt", branch = "main" }
+proc-macro2 = { git = "https://github.com/dtolnay/proc-macro2", branch = "master" }
+quote = { git = "https://github.com/dtolnay/quote", branch = "master" }
+syn = { git = "https://github.com/dtolnay/syn", branch = "master" }
+unicode-ident = { git = "https://github.com/dtolnay/unicode-ident", branch = "master" }
+thiserror = { git = "https://github.com/dtolnay/thiserror", branch = "master" }
+thiserror-impl = { git = "https://github.com/dtolnay/thiserror", branch = "master" }
+bitflags = { git = "https://github.com/bitflags/bitflags", branch = "main" }
+byteorder = { git = "https://github.com/BurntSushi/byteorder", branch = "master" }
+document-features = { git = "https://github.com/slint-ui/document-features", branch = "master" }
+litrs = { git = "https://github.com/LukasKalbertodt/litrs", branch = "main" }
+stable_deref_trait = { git = "https://github.com/storyyeller/stable_deref_trait", branch = "master" }
+void = { git = "https://github.com/reem/rust-void", branch = "master" }
+

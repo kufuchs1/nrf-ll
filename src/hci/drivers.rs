@@ -10,6 +10,7 @@
 //! random number driver: the ECB the link layer encrypts with has no
 //! decryption, which embassy-crypto's AES driver requires.
 
+use crate::rng::fill;
 use embassy_crypto::driver::Rng;
 
 /// The hardware random number generator.
@@ -17,7 +18,7 @@ struct Hardware;
 
 impl Rng for Hardware {
     #[inline]
-    fn fill_bytes(buf: &mut [u8]) { crate::rng::fill(buf); }
+    fn fill_bytes(buf: &mut [u8]) { fill(buf); }
 }
 
 embassy_crypto::rng_impl!(Hardware);
