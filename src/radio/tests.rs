@@ -10,7 +10,7 @@
 
 #[cfg(feature = "coded-phy")]
 use super::{CODED_ADDRESS_US, Coding};
-use super::{Phy, Switching, Turn, Turnaround, turn};
+use super::{PHY_2M, Phy, Switching, Turn, Turnaround, turn};
 use core::slice::Iter;
 
 /// An empty PDU on LE 1M on the air.
@@ -374,6 +374,12 @@ where
 
 /// The vectors of the time on air: an empty PDU, and 27 octets of payload
 /// with a MIC, the default data length's 328 us on LE 1M.
+/// LE 2M is the nRF52 chips' alone.
+#[test]
+fn only_the_nrf52_chips_have_le_2m() {
+    assert_eq!(PHY_2M, cfg!(feature = "_nrf52"));
+}
+
 #[test]
 fn the_time_on_air_of_le_1m_and_le_2m_follows_the_octets() {
     assert_eq!(Phy::M1.pdu_us(2), 80);
