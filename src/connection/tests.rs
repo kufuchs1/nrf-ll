@@ -504,6 +504,28 @@ fn an_empty_control_pdu_keeps_the_event_open() {
     assert!(!closing.follow.more);
 }
 
+/// Two data PDUs in one event fill the host's receive queue, so the next
+/// event is prepared without room for data. The host's take of one wakes
+/// the sleep before that event, which counts the room again.
+#[test]
+fn a_take_from_a_full_receive_queue_wakes_the_link_layer_for_its_room() {
+    let shared = Shared::new();
+    let mut link = connection();
+    assert!(shared.push_acl_in(Llid::Start, &[1], 0));
+    assert!(shared.push_acl_in(Llid::Continuation, &[2], 0));
+    link.prepare_room(&shared);
+    assert_eq!(link.room.acl, 0);
+    assert!(!shared.take_wakeup());
+    let mut acl = link::AclIn::EMPTY;
+    assert!(matches!(Link::new(&shared).try_next(&mut acl), Some(link::Rx::Acl)));
+    assert!(shared.take_wakeup(), "the take wakes the sleep before the event");
+    link.prepare_room(&shared);
+    assert_eq!(link.room.acl, 1);
+    // A take from a queue that had room needs no wake.
+    assert!(matches!(Link::new(&shared).try_next(&mut acl), Some(link::Rx::Acl)));
+    assert!(!shared.take_wakeup());
+}
+
 #[test]
 fn encrypted_payload_cannot_omit_mic() {
     for len in 1..=4 {
@@ -1699,12 +1721,102 @@ fn a_retained_update_event_holds_off_no_update() {
         let mut request = connection();
         request.notifications[0] = Some(retained);
         request.handle_control(&parameter_request(OP_CONNECTION_PARAM_REQ), false);
-        assert!(request.remote_request.is_some());
+        assert!(request.remote_request.is_some() && request.queue.is_empty());
         let mut phys = connection();
         phys.notifications[0] = Some(retained);
         phys.handle_control(&phy_update, false);
         assert_eq!(phys.abort, None);
     }
+}
+
+/// Updates the central makes one after the other while the host is blocked
+/// take one place each among the retained events: the newer event of a
+/// kind replaces the older, and the host still gets one parameter event
+/// per connection update, each with the parameters now in use.
+#[test]
+fn updates_while_the_host_is_blocked_coalesce_their_events() {
+    let shared = Shared::with_all_events();
+    fill(&shared);
+    let mut link = connection();
+    for (index, interval, to_central) in [(1_u8, 24_u8, 1_u8), (2, 36, 2), (3, 48, 1), (4, 60, 2)] {
+        let instant = index.strict_mul(10);
+        link.handle_control(&[OP_CONNECTION_UPDATE_IND, 1, 0, 0, interval, 0, 0, 0, 0x58, 2, instant, 0], false);
+        link.counter = u16::from(instant);
+        link.apply_instants(&shared);
+        if chip::PHY_2M {
+            link.handle_control(&[OP_PHY_UPDATE_IND, 2, to_central, instant.strict_add(5), 0], false);
+        }
+        link.counter = u16::from(instant.strict_add(5));
+        link.apply_instants(&shared);
+        link.handle_control(&[OP_LENGTH_REQ, 27 + index, 0, 0x48, 0x08, 27 + index, 0, 0x48, 0x08], false);
+        link.drive_length(&shared);
+        link.queue.clear();
+        assert_eq!(link.abort, None);
+        assert!(link.notifications.iter().flatten().count() <= 3);
+    }
+    // The host reads its events: four connection updates, the last
+    // parameters and PHYs.
+    while shared.take_event().is_some() {}
+    let mut events = Vec::new();
+    for _ in 0_i32..8_i32 {
+        link.flush_notifications(&shared);
+        events.extend(from_fn(|| shared.take_event()));
+    }
+    let last = ConnectionParams::new(60, 0, 600);
+    let updates: Vec<_> = events.iter().filter(|event| event.is_params_update()).collect();
+    assert_eq!(updates.len(), 4);
+    assert!(updates.iter().all(|&&event| event == Event::ParamsUpdated { params: last, status: 0 }));
+    let phys: Vec<_> =
+        events.iter().filter(|event| matches!(event, Event::PhyUpdated { rx: _, status: _, tx: _ })).collect();
+    if chip::PHY_2M {
+        assert_eq!(phys.len(), 1);
+        assert_eq!(**assert_some!(phys.first()), Event::PhyUpdated { rx: 2, status: 0, tx: 2 });
+    }
+    let lengths = events.iter().filter(|event| matches!(event, Event::DataLength(_))).count();
+    assert!(lengths <= 1);
+}
+
+/// A blocked host can be owed every kind of event at once, the parameter
+/// and PHY updates both from the central and as the outcome of its own
+/// request: the link keeps all of them and the host gets them in order
+/// once it reads again, where three places used to end the link.
+#[test]
+fn a_blocked_host_is_owed_every_kind_of_event_at_once() {
+    let shared = Shared::with_all_events();
+    fill(&shared);
+    let mut link = connection();
+    let params = ConnectionParams::new(24, 0, 600);
+    let events = [
+        Event::Connected(Epoch::for_test(1)),
+        Event::DataLength([251, 2120, 251, 2120]),
+        Event::ParamsUpdated { params, status: 0 },
+        Event::ParamsUpdated { params, status: ERROR_UNACCEPTABLE_PARAMETERS },
+        Event::PhyUpdated { rx: 1, status: 0, tx: 1 },
+        Event::PhyUpdated { rx: 1, status: ERROR_UNSUPPORTED_FEATURE, tx: 1 },
+        Event::PayloadTimeout,
+        Event::ParamsRequested(ParamRange::new(12, 24, 4, 600)),
+        Event::RemoteFeatures { features: [1; 8], status: 0 },
+        Event::RemoteVersion([0x0D, 0x59, 0, 1, 0]),
+    ];
+    for event in events {
+        link.notify(event, &shared);
+        assert_eq!(link.abort, None);
+    }
+    // One more is beyond what the host can be owed.
+    let mut beyond = connection();
+    for event in events {
+        beyond.notify(event, &shared);
+    }
+    beyond.notify(Event::RemoteFeatures { features: [0; 8], status: ERROR_FAILED_TO_ESTABLISH }, &shared);
+    assert_eq!(beyond.abort, Some(ERROR_HARDWARE_FAILURE));
+    while shared.take_event().is_some() {}
+    let mut delivered = Vec::new();
+    for _ in 0_i32..4_i32 {
+        link.flush_notifications(&shared);
+        delivered.extend(from_fn(|| shared.take_event()));
+    }
+    assert_eq!(delivered, events);
+    assert!(link.notifications.iter().all(Option::is_none));
 }
 
 /// A connection update PDU to `interval` with the current latency and

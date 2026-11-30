@@ -91,6 +91,17 @@ const ERROR_UNACCEPTABLE_PARAMETERS: u8 = 0x3B;
 const HOST_REPLY_US: Micros = Micros(30_000_000);
 /// Maximum time allowed for an encryption procedure.
 const PROCEDURE_TIMEOUT_US: Micros = Micros(40_000_000);
+/// Places for host notifications retained while the host's event queue is
+/// full: one for each event a blocked host can be owed at once. A blocked
+/// host starts no procedure, so each kind is owed at most once from the
+/// central's side and once as the outcome of a request the host made
+/// before it blocked, and [`Event::supersedes`] keeps a newer event of a
+/// kind and status in the older one's place. That is the link's start,
+/// the data length, the payload timeout, the central's parameter request
+/// and the remote features and version once each, and the parameter and
+/// PHY updates twice each: ten. The link ends with Hardware Failure only
+/// if more come all the same.
+const RETAINED_EVENTS: usize = 10;
 /// Supported link layer features.
 ///
 /// LE encryption, the connection parameters request procedure, the extended
@@ -939,7 +950,7 @@ pub struct Connection {
     /// Transmit PHY to apply with the next PHY instant.
     next_tx_phy:            Phy,
     /// Ordered host notifications retained while its queue is full.
-    notifications:          [Option<Event>; 3],
+    notifications:          [Option<Event>; RETAINED_EVENTS],
     /// Deadline of the host's connection parameter request, while it runs.
     param_request:          Option<At> = None,
     /// Status of the host's connection parameter request to report when it
@@ -2201,8 +2212,10 @@ impl Connection {
             if !shared.try_push_event(event) {
                 return;
             }
-            let [_, second, third] = self.notifications;
-            self.notifications = [second, third, None];
+            self.notifications.rotate_left(1);
+            if let Some(last) = self.notifications.last_mut() {
+                *last = None;
+            }
         }
         let (owed, status, params) = self.updates_owed;
         for remaining in (0..owed).rev() {
@@ -2657,11 +2670,11 @@ impl Connection {
     /// connection or PHY update waits for its instant. An event of an
     /// earlier update that the host has yet to receive does not count: that
     /// procedure ended at its instant, and its event waits in
-    /// `notifications`, behind which a later update's event queues, as
-    /// Zephyr keeps the notification's buffer from the PDU on
-    /// (`llcp_rx_node_retain` in `ull_llcp_conn_upd.c`). A connection, PHY or
-    /// channel map update ends the link, a connection parameter request is
-    /// rejected.
+    /// `notifications`, where a later update's event takes its place
+    /// ([`Self::notify`]), as Zephyr keeps the notification's buffer from the
+    /// PDU on (`llcp_rx_node_retain` in `ull_llcp_conn_upd.c`). A connection,
+    /// PHY or channel map update ends the link, a connection parameter
+    /// request is rejected.
     const fn instant_busy(&self) -> bool {
         self.channel_update.is_some() || self.param_update.is_some() || self.phy_update.is_some()
     }
@@ -2745,7 +2758,7 @@ impl Connection {
                 length.reported = length.effective();
                 length
             },
-            notifications: [None; 3],
+            notifications: [None; RETAINED_EVENTS],
             anchor: ended,
             announced_power: [DEFAULT_LEVEL; POWER_PHYS],
             central_features: None,
@@ -2898,8 +2911,29 @@ impl Connection {
         }
     }
 
-    /// Retains a host notification without blocking radio progress.
+    /// Retains a host notification without blocking radio progress. A
+    /// report of the link's state, its connection parameters, PHYs or data
+    /// lengths, takes the place of a retained one of its kind and status
+    /// ([`Event::supersedes`]), so that updates the central makes one after
+    /// the other while the host is blocked take one place: the host learns
+    /// the state they left, and still gets one parameter event per update
+    /// ([`Self::updates_owed`]). Zephyr likewise goes on with the central's
+    /// procedures while their notifications wait (`RP_CU_STATE_WAIT_NTF_AVAIL`
+    /// in `ull_llcp_conn_upd.c`).
     pub(crate) fn notify(&mut self, event: Event, shared: &Shared) {
+        if let Some(index) =
+            self.notifications.iter().position(|slot| slot.is_some_and(|retained| event.supersedes(&retained)))
+        {
+            if let Some(rest) = self.notifications.get_mut(index..) {
+                rest.rotate_left(1);
+                if let Some(last) = rest.last_mut() {
+                    *last = None;
+                }
+            }
+            if event.is_params_update() {
+                self.updates_owed.0 = self.updates_owed.0.saturating_add(1);
+            }
+        }
         if self.notifications.iter().all(Option::is_none) && shared.try_push_event(event) {
             return;
         }

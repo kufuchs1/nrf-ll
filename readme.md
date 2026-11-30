@@ -134,7 +134,9 @@ Behaviour worth knowing:
   credits always finds room; a packet beyond them is dropped with Data Buffer Overflow, where the host unmasked it
   (TrouBLE does not). There is no flow control
   towards the host: the link layer does not acknowledge a packet from the central while its queue towards the host is
-  full, and the central sends it again.
+  full, and the central sends it again. The host's read that frees a place in the full queue wakes the link layer,
+  which then counts the room again before its next event, so the central's packets are taken there and do not wait
+  another interval.
 - **Handles** count up from 0 to 0x0EFF and wrap, so a command for a link that ended cannot reach the next one.
 - **Masked events** are answered as Zephyr's controller does: a masked Long Term Key Request gets the negative reply,
   a masked Remote Connection Parameter Request is rejected with Unsupported Remote Feature (0x1A). A link whose
@@ -263,6 +265,14 @@ host side.
   second packet of ours, and ends the event: after our answer as without more data, before the central's next
   packet as for a packet not heard, which the central sends again. Every wait on the radio is bounded. The link's
   counters report these starts (`Counters::late_starts`).
+- **A host that does not read** for a while, as during a P-256 multiplication in software of about 3 s, holds up
+  neither the link nor the central's procedures. The link layer's queue towards the host holds 6 events, and the
+  connection keeps 10 more, one for each event such a host can be owed at once; only more than that ends the link with
+  Hardware Failure (0x03). A newer report of the connection parameters, the PHYs or the data lengths takes the place
+  of one of its kind and status that still waits, so that the central may update the link as often as it likes
+  meanwhile: the host learns the state the updates left, and still gets one Connection Update Complete per update,
+  each with the parameters in use. Zephyr likewise goes on with the central's procedures while their notification
+  waits for a buffer.
 - **Peripheral latency** is used only while the link is quiet: not during the first second, not within 200 ms or 8
   events after a payload in either direction, and not while the host holds it off. After an event in which it heard
   nothing, the link layer listens at every event until it hears the central again, as Zephyr does.
@@ -302,8 +312,8 @@ ready allowance of 100 µs on LE 2M, a longer crystal debounce and transmit powe
 and S=2: the CCM's rate follows the radio's RATEBOOST through PPI channel 18, as in Zephyr.
 
 **nRF51.** A 16 MHz Cortex-M0 with 16 or 32 KB of RAM. No LE 2M, no data length extension and no fast ramp-up; the
-turnarounds use the radio's shortcuts, and `Radio::new` takes only `RADIO` and `RNG`. `link::Shared` takes 840 bytes,
-a `Connection` 1248 and the link layer task's future 2120 on thumbv6m ([`src/chip/nrf51.rs`](src/chip/nrf51.rs)).
+turnarounds use the radio's shortcuts, and `Radio::new` takes only `RADIO` and `RNG`. `link::Shared` takes 984 bytes,
+a `Connection` 1544 and the link layer task's future 2384 on thumbv6m ([`src/chip/nrf51.rs`](src/chip/nrf51.rs)).
 
 ## Changes from nrf-ble
 
@@ -334,6 +344,11 @@ a `Connection` 1248 and the link layer task's future 2120 on thumbv6m ([`src/chi
   map `ConnectInd` hands on. A PDU of the reserved LLID, or a Start or Control PDU without payload, is acknowledged and
   dropped instead of ending the link with 0x1E. A control PDU without a queue place for its answer, counting those of
   the PDUs still waiting, is not acknowledged instead of overflowing the queue.
+- While the host does not read, a newer report of the connection parameters, the PHYs or the data lengths takes the
+  place of one of its kind that waits for room, and the connection keeps 10 events instead of 3, one for each the host
+  can be owed, so a run of updates from the central no longer ends the link with Hardware Failure (0x03).
+- A read that frees a place in the full queue towards the host wakes the link layer, which counts the room again
+  before its next event, instead of leaving the central's data of that event unacknowledged.
 
 ## Bring-up
 

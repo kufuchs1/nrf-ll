@@ -338,6 +338,27 @@ fn data_received_before_the_encryption_comes_before_its_event_and_data_after_it_
     assert_eq!(read(&hci), None);
 }
 
+/// The host's read of a fragment from the full receive queue wakes the link
+/// layer, which prepared its next event without room for the central's
+/// data and counts the room again before it.
+#[test]
+fn reading_from_a_full_receive_queue_wakes_the_link_layer() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    for octet in (1..).take(ACL_IN_BUFFERS) {
+        assert!(shared.push_acl_in(Llid::Start, &[octet], 0));
+    }
+    assert_eq!(shared.acl_room(), 0);
+    _ = shared.take_wakeup();
+    assert_eq!(read(&hci), Some(data(1)));
+    assert!(shared.take_wakeup(), "the read woke the link layer");
+    assert_eq!(read(&hci), Some(data(2)));
+    // A read from a queue that had room needs no wake.
+    assert!(!shared.take_wakeup());
+}
+
 #[test]
 fn encrypted_data_waits_for_an_encryption_event_still_on_its_way() {
     let shared = Shared::new();

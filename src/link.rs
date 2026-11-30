@@ -41,11 +41,14 @@
 //!
 //! The event queue holds [`EVENT_QUEUE`] events, as the thread executor may
 //! stall for seconds during a P-256 multiplication in software (about 3 s on
-//! the nRF51). The connection keeps three
-//! more until the queue has room, and ends the link with a hardware failure
-//! (0x03) if a fourth one does not fit. An update's event that waits there
-//! never holds off the central's next update: that procedure ended at its
-//! instant.
+//! the nRF51). The connection keeps ten more until the queue has room, one
+//! for each event a blocked host can be owed at once, and ends the link with
+//! a hardware failure (0x03) only if more come all the same. An update's
+//! event that waits there never holds off the central's next update: that
+//! procedure ended at its instant. A newer report of the connection
+//! parameters, the PHYs or the data lengths takes the place of a waiting one
+//! of its kind and status, so the host learns the state the updates left,
+//! and still gets one [`Event::ParamsUpdated`] per connection update.
 //!
 //! # Sending
 //!
@@ -562,6 +565,24 @@ pub enum Event {
 impl Event {
     /// Whether this starts a link.
     pub(crate) const fn is_connected(&self) -> bool { matches!(self, Self::Connected(_)) }
+
+    /// Whether this reports connection parameters.
+    pub(crate) const fn is_params_update(&self) -> bool { matches!(self, Self::ParamsUpdated { params: _, status: _ }) }
+
+    /// Whether this report of the link's state makes `older`, a report not
+    /// yet delivered, redundant: both report the data lengths, or both the
+    /// connection parameters or the PHYs with the same status, and this one
+    /// the newer state.
+    pub(crate) const fn supersedes(&self, older: &Self) -> bool {
+        match (*self, *older) {
+            (Self::DataLength(_), Self::DataLength(_)) => true,
+            (Self::ParamsUpdated { params: _, status }, Self::ParamsUpdated { params: _, status: before })
+            | (Self::PhyUpdated { rx: _, status, tx: _ }, Self::PhyUpdated { rx: _, status: before, tx: _ }) => {
+                status == before
+            },
+            _ => false,
+        }
+    }
 }
 
 /// A received ACL fragment.
@@ -1501,7 +1522,7 @@ impl Shared {
     #[cfg(test)]
     pub(crate) fn take_acl_in(&self) -> Option<AclIn> {
         let acl = self.acl_in.try_receive().ok();
-        self.acl_taken.signal(());
+        self.taken_acl_in();
         acl
     }
 
@@ -1553,6 +1574,20 @@ impl Shared {
     /// Takes a wakeup from the host that nothing waited for. Returns whether
     /// there was one.
     pub(crate) fn take_wakeup(&self) -> bool { self.wakeup.try_take().is_some() }
+
+    /// Counts a fragment the host took from its receive queue. A take from a
+    /// full queue also wakes the link layer's sleep before the next event:
+    /// it counted no room for the central's data when it prepared that event,
+    /// and counts it again then, instead of leaving every data PDU of the
+    /// central in that event unacknowledged until the host happens to pass
+    /// something else. [`crate::hci`] takes fragments with
+    /// [`Link::try_acl`], so its reads wake the link layer as well.
+    fn taken_acl_in(&self) {
+        self.acl_taken.signal(());
+        if self.acl_in.free_capacity() == 1 {
+            self.wakeup.signal(());
+        }
+    }
 
     /// Queues an event for the host. Returns false if there is no room.
     pub(crate) fn try_push_event(&self, event: Event) -> bool { self.events.try_send(event).is_ok() }
@@ -1916,7 +1951,7 @@ impl<'shared> Link<'shared> {
             Either::First(event) => Rx::Event(event),
             Either::Second(received) => {
                 *acl = received;
-                self.shared.acl_taken.signal(());
+                self.shared.taken_acl_in();
                 Rx::Acl
             },
         }
@@ -2381,7 +2416,7 @@ impl<'shared> Link<'shared> {
     /// does for fragments: the link layer then counts it as read.
     pub(crate) fn try_acl(self) -> Option<AclIn> {
         let received = self.shared.acl_in.try_receive().ok()?;
-        self.shared.acl_taken.signal(());
+        self.shared.taken_acl_in();
         Some(received)
     }
 
@@ -2397,7 +2432,7 @@ impl<'shared> Link<'shared> {
             return Some(Rx::Event(event));
         }
         *acl = self.shared.acl_in.try_receive().ok()?;
-        self.shared.acl_taken.signal(());
+        self.shared.taken_acl_in();
         Some(Rx::Acl)
     }
 
