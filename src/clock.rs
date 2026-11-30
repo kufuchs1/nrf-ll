@@ -850,23 +850,16 @@ impl<'peripherals> Clock<'peripherals> {
         }
         self.pause();
         let Some((tick, time)) = self.paused else { return true };
-        // `at` is ahead of the paused time, but its setup start may not be:
-        // `idle_until` pauses at the moment it is called, which can be less
-        // than [`SETUP_US`] before `at`. A wrapping span there would arm a
-        // restart some 71 minutes out, so the start is taken as too late,
-        // like the check below, as Zephyr aborts a late prepare
-        // (`lll_preempt_calc` in `lll_peripheral.c`) rather than wait.
-        let Some(span) = at.before(SETUP).ahead_of(time) else {
+        let elapsed = rtc_now().wrapping_sub(tick) & RTC_MASK;
+        // A restart that lies before the pause, or too close after the
+        // ticks already passed, is taken as too late: the clock restarts at
+        // once, as Zephyr aborts a late prepare (`lll_preempt_calc` in
+        // `lll_peripheral.c`) rather than wait.
+        let Some(ticks) = restart_ticks(at, time, elapsed, self.lead) else {
             self.resume_now().await;
             return true;
         };
-        let ticks = us_to_ticks(span);
         let resume = tick.wrapping_add(ticks) & RTC_MASK;
-        let elapsed = rtc_now().wrapping_sub(tick) & RTC_MASK;
-        if ticks < elapsed.saturating_add(us_to_ticks(self.lead)).saturating_add(RTC_MIN_TICKS) {
-            self.resume_now().await;
-            return true;
-        }
         let mut restart = ResumeGuard::new(self, (tick, time));
         RTC.cc(RTC_RESUME).write(|w| w.set_compare(resume));
         RTC.events_compare(RTC_RESUME).write_value(0);
@@ -1244,6 +1237,22 @@ fn request_crystal() -> bool {
     })
 }
 
+/// RTC ticks from the pause at `time` until TIMER0 restarts for a sleep
+/// until `at`: [`SETUP_US`] before `at`. `None` if that restart cannot be
+/// armed anymore, `elapsed` ticks after the pause, with the crystal's
+/// `lead` and the compare's [`RTC_MIN_TICKS`] still to come, and the clock
+/// restarts at once instead.
+///
+/// The restart may also lie before the pause itself: `idle_until` pauses
+/// at the moment it is called, and a sleep that a wakeup cut short leaves
+/// the clock paused, both possibly less than [`SETUP_US`] before `at`. The
+/// wrapping difference would then arm a restart about 71 minutes ahead.
+const fn restart_ticks(at: At, time: At, elapsed: u32, lead: Micros) -> Option<u32> {
+    let Some(lead_in) = at.before(SETUP).ahead_of(time) else { return None };
+    let ticks = us_to_ticks(lead_in);
+    if ticks < elapsed.saturating_add(us_to_ticks(lead)).saturating_add(RTC_MIN_TICKS) { None } else { Some(ticks) }
+}
+
 /// Whether the RTC counter is past `tick`.
 fn passed(tick: u32) -> bool {
     let difference = rtc_now().wrapping_sub(tick) & RTC_MASK;
@@ -1361,5 +1370,40 @@ mod tests {
         // would fire only after the counter wrapped.
         assert_eq!(armed_ahead(At(0x8000_0000), At(0), Micros::ZERO), None);
         assert_eq!(armed_ahead(At(0x7FFF_FFFE), At(0), Micros::ZERO), Some(Micros(0x7FFF_FFFE)));
+    }
+
+    /// A sleep until a radio start less than [`SETUP_US`] after the pause
+    /// of a clock already paused, by `idle_until` or a sleep that a wakeup
+    /// cut short, restarts the clock at once: its restart would lie before
+    /// the pause, and the wrapping difference armed a restart about 71
+    /// minutes later.
+    #[test]
+    fn a_restart_before_the_pause_restarts_the_clock_at_once() {
+        let lead = CRYSTAL_LEAD_US;
+        for origin in [0, 0x8000_0000, u32::MAX.strict_sub(100)] {
+            let time = At(origin);
+            for until in [0, 1, 200, SETUP_US.strict_sub(1), SETUP_US] {
+                assert_eq!(restart_ticks(time.after(Micros(until)), time, 0, lead), None);
+                assert_eq!(restart_ticks(time.after(Micros(until)), time, 3, lead), None);
+            }
+        }
+    }
+
+    /// A restart far enough ahead is armed at its tick, also across the
+    /// wrap of the clock; one too close for the crystal's lead and the
+    /// compare's two ticks after the ticks that passed since the pause is
+    /// not.
+    #[test]
+    fn a_restart_far_enough_ahead_is_armed_at_its_tick() {
+        let lead = Micros(300);
+        for origin in [0, u32::MAX.strict_sub(100)] {
+            let time = At(origin);
+            // 9.7 ms after the pause: 317 ticks of 30.5 us.
+            let at = time.after(Micros(10_000));
+            assert_eq!(restart_ticks(at, time, 0, lead), Some(317));
+            // The lead's 9 ticks and the compare's 2 must still be ahead.
+            assert_eq!(restart_ticks(at, time, 317 - 11, lead), Some(317));
+            assert_eq!(restart_ticks(at, time, 317 - 10, lead), None);
+        }
     }
 }
