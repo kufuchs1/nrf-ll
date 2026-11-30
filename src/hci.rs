@@ -25,19 +25,37 @@
 //! address: Read `BD_ADDR` gives zero, and the host sets a static random
 //! address with LE Set Random Address.
 //!
+//! # Received data
+//!
+//! The host gets each L2CAP PDU whole, in one ACL packet marked as the first
+//! of an automatically flushable message: the transport gathers the
+//! fragments the link layer received, a start and its continuations, up to
+//! the length the PDU's basic header announces. What makes no PDU is
+//! dropped, and the link goes on: a start while a PDU is gathered drops that
+//! PDU, a continuation without a start is dropped, and so is a PDU longer
+//! than its header announces, one longer than the host takes and one whose
+//! fragments came under different keys. The host takes 251 octets with the
+//! header, or up to 255, the most `ExternalController` reads, if it
+//! announced that much with Host Buffer Size, as `TrouBLE` does. `TrouBLE`
+//! would end the link on a stray start or continuation (`host.rs`
+//! `handle_acl`); Zephyr's host drops them as the transport does (`conn.c`
+//! `bt_acl_recv`). Which channels a PDU may use stays the host's to check.
+//!
 //! # Order and security
 //!
 //! The link layer queues events and received data separately
 //! ([`crate::link`]). The transport merges them in the order HCI requires:
 //! a connection complete event before the link's first data, a
 //! disconnection complete event after its last, and an Encryption Change or
-//! Encryption Key Refresh Complete exactly between the data received before
-//! the encryption (re)started and the data received under its key. It tells
+//! Encryption Key Refresh Complete exactly between the PDUs received before
+//! the encryption (re)started and the PDUs received under its key. It tells
 //! the two apart by the key generation the link layer stamps on each
-//! fragment ([`crate::link::AclIn::key`]). A host that checks each request
-//! against the encryption state these events reported when it read the
-//! request can therefore never take a write that came in unencrypted, or
-//! under a key it has not yet authenticated, for one under the new key.
+//! fragment ([`crate::link::AclIn::key`]); a PDU whose fragments straddle an
+//! encryption event is dropped, so none mixes data from both sides of it. A
+//! host that checks each request against the encryption state these events
+//! reported when it read the request can therefore never take a write that came
+//! in unencrypted, or under a key it has not yet authenticated, for one under
+//! the new key.
 //!
 //! `TrouBLE` does not check at that point: its receiver queues an ATT
 //! request as it is and takes the Encryption Change at once (`host.rs`
@@ -55,8 +73,8 @@
 //! Long Term Key Request Reply goes to the link layer, which overwrites it
 //! once the session key is derived; the identity resolving keys of LE Add
 //! Device To Resolving List go to the resolving list; the transport's own
-//! copies, of the command and of each packet it reads out, are overwritten
-//! after use. A key request the
+//! copies, of the command, of each packet it reads out and of each PDU it
+//! gathered, are overwritten after use. A key request the
 //! host masked is answered negatively at once, and a central's connection
 //! parameter request it masked is rejected with Unsupported Remote Feature
 //! (0x1A), as Zephyr's controller does.
@@ -84,6 +102,8 @@ mod command;
 mod drivers;
 /// The events in their wire form.
 mod event;
+/// L2CAP reassembly towards the host.
+mod reassembly;
 #[cfg(test)] mod tests;
 /// The transport under the real `TrouBLE` host. Its security manager draws
 /// on embassy-crypto's random number driver, which the tests register in
@@ -116,13 +136,18 @@ use embassy_sync::{
 };
 use embedded_io::{Error as IoError, ErrorKind, ErrorType, Write, WriteFmtError};
 use event::{EVENT_MAX, Packet};
+use reassembly::{PDU_MAX, Reassembly};
 
 /// The ACL data header: handle with flags, and length.
 const ACL_HEADER_LEN: usize = 4;
-/// Largest packet in either direction: an event, or an ACL header with
-/// [`ACL_MAX`] octets.
+/// Largest packet of the host's but extended advertising data: a command,
+/// none longer than an event, or an ACL header with [`ACL_MAX`] octets.
 const PACKET_MAX: usize =
     if EVENT_MAX > ACL_HEADER_LEN.strict_add(ACL_MAX) { EVENT_MAX } else { ACL_HEADER_LEN.strict_add(ACL_MAX) };
+/// Largest packet for the host: an event, or an ACL header with a whole
+/// L2CAP PDU of up to [`PDU_MAX`] octets.
+const READ_MAX: usize =
+    if EVENT_MAX > ACL_HEADER_LEN.strict_add(PDU_MAX) { EVENT_MAX } else { ACL_HEADER_LEN.strict_add(PDU_MAX) };
 /// Largest command the controller takes: LE Set Extended Advertising Data
 /// with an opcode and length (3), its fixed parameters (4) and 251 octets
 /// (Core, Vol 4, Part E, 7.8.54), which Zephyr's controller takes whole
@@ -377,6 +402,9 @@ struct State {
     adv_params:  Option<AdvParams>,
     /// A second event that one event of the link layer gave.
     extra:       Option<Packet>,
+    /// The octets of ACL data the host announced it takes in one packet
+    /// with Host Buffer Size, 0 before it did.
+    host_acl:    u16,
     /// The link the host knows of, or the one it was not told of until it
     /// ends.
     link:        Option<Current>,
@@ -387,16 +415,16 @@ struct State {
     /// Whether the host sent a packet beyond its credits since it last
     /// learned of one: Data Buffer Overflow.
     overflow:    bool,
+    /// The L2CAP PDU gathered from the received fragments, or a complete
+    /// one that waits for the host, possibly for its encryption event.
+    rx:          Reassembly,
     /// The scan response data.
     scan_data:   Data,
     /// The handle of the advertising set, once the host created it.
     #[cfg(feature = "extended-advertising")]
     set:         Option<u8>,
-    /// A received fragment taken from the link layer that waits for its
-    /// encryption event.
-    stash_acl:   Option<AclIn>,
-    /// An encryption event taken from the link layer that waits for the data
-    /// received before it.
+    /// An event taken from the link layer that waits for the data received
+    /// before it.
     stash_event: Option<Event>,
 }
 
@@ -408,23 +436,27 @@ impl State {
             adv_enabled: false,
             adv_params: None,
             extra: None,
+            host_acl: 0,
             link: None,
             masks: Masks::DEFAULT,
             next_handle: 0,
             overflow: false,
+            rx: Reassembly::new(),
             scan_data: Data::EMPTY,
             #[cfg(feature = "extended-advertising")]
             set: None,
-            stash_acl: None,
             stash_event: None,
         }
     }
+
+    /// Takes a fragment received on the link towards the PDU it belongs to.
+    fn take(&mut self, acl: &AclIn) { self.rx.push(acl, reassembly::limit(self.host_acl)); }
 }
 
 /// What the transport reports next.
 enum Output {
-    /// A received fragment for the link with the handle.
-    Acl(AclIn, u16),
+    /// The complete PDU in [`State::rx`] for the link with the handle.
+    Acl(u16),
     /// An event.
     Event(Packet),
 }
@@ -646,40 +678,38 @@ impl<'shared> Hci<'shared> {
         Self { link, responses: Channel::new(), state: Mutex::new(State::new()), written: Signal::new() }
     }
 
-    /// The next fragment or event in the order the module documentation
-    /// gives, if one waits.
+    /// The next PDU or event in the order the module documentation gives, if
+    /// one waits.
     fn next_ordered(&self) -> Option<Output> {
         loop {
-            // A fragment already taken goes first once its key generation
-            // was announced: it is older than any event not yet reported.
-            let ready = self.state.lock(|state| {
-                let keys = state.link.map_or(0, |current| current.keys);
-                let ready = state.stash_acl.filter(|acl| acl.key() <= keys)?;
-                state.stash_acl = None;
-                Some(ready)
-            });
-            if let Some(acl) = ready {
+            // A complete PDU goes first once its key generation was
+            // announced: it is older than any event not yet reported.
+            let ready = self.state.lock(|state| state.rx.ready(state.link.map_or(0, |current| current.keys)));
+            if ready {
                 if let Some(handle) = self.reported_handle() {
-                    return Some(Output::Acl(acl, handle));
+                    return Some(Output::Acl(handle));
                 }
-                // No link the host knows of: the fragment may belong to a link
-                // whose connection event the link layer queued after the
-                // fragment was taken. That event goes first.
-                let Some(next) = self.link.try_event() else { continue };
-                self.state.lock(|state| {
-                    state.stash_acl = Some(acl);
-                    state.stash_event = Some(next);
-                });
+                // No link the host knows of: the PDU may belong to a link
+                // whose connection event the link layer queued after its
+                // fragments were taken. That event goes first.
+                let Some(next) = self.link.try_event() else {
+                    self.state.lock(|state| state.rx.clear());
+                    continue;
+                };
+                self.state.lock(|state| state.stash_event = Some(next));
             }
             let taken = self.state.lock(|state| state.stash_event.take()).or_else(|| self.link.try_event());
             if let Some(next) = taken {
                 let advances = matches!(next, Event::Encryption { on: true, refresh: _, status: SUCCESS });
-                if advances && self.state.lock(|state| state.stash_acl.is_none()) {
+                if advances && !self.state.lock(|state| state.rx.is_complete()) {
                     // Data received before the encryption event, under the
-                    // previous key or none, goes first.
+                    // previous key or none, goes first: the fragments that
+                    // wait are gathered until one completes a PDU or none is
+                    // left. A PDU still incomplete then cannot be completed
+                    // under the new key.
                     if let Some(acl) = self.link.try_acl() {
                         self.state.lock(|state| {
-                            state.stash_acl = Some(acl);
+                            state.take(&acl);
                             state.stash_event = Some(next);
                         });
                         continue;
@@ -690,9 +720,10 @@ impl<'shared> Hci<'shared> {
                         current.keys = current.keys.saturating_add(1);
                     }
                     if matches!(next, Event::Disconnected(_)) {
-                        // Data of a key whose event never came: the link
-                        // ended before the link layer could report it.
-                        state.stash_acl = None;
+                        // A PDU the link did not complete, or one of a key
+                        // whose event never came: the link ended before the
+                        // link layer could report it.
+                        state.rx.clear();
                     }
                 });
                 if let Some(packet) = self.event(next) {
@@ -700,21 +731,21 @@ impl<'shared> Hci<'shared> {
                 }
                 continue;
             }
-            if self.state.lock(|state| state.stash_acl.is_some()) {
-                // The fragment waits for the encryption event of its key.
-                // Should the link have ended without one, nothing announces the
-                // key: the fragment and the rest of the link's data are
-                // dropped, so the link layer, which reports the end only once
-                // the host read all data, is never held up.
+            if self.state.lock(|state| state.rx.is_complete()) {
+                // The PDU waits for the encryption event of its key. Should
+                // the link have ended without one, nothing announces the
+                // key: the PDU and the rest of the link's data are dropped,
+                // so the link layer, which reports the end only once the
+                // host read all data, is never held up.
                 let epoch = self.link.info().map(|info| info.epoch);
                 if self.state.lock(|state| state.link.is_some_and(|current| Some(current.epoch) == epoch)) {
                     return None;
                 }
-                self.state.lock(|state| state.stash_acl = None);
+                self.state.lock(|state| state.rx.clear());
                 continue;
             }
             let acl = self.link.try_acl()?;
-            self.state.lock(|state| state.stash_acl = Some(acl));
+            self.state.lock(|state| state.take(&acl));
         }
     }
 
@@ -746,9 +777,13 @@ impl<'shared> Hci<'shared> {
         self.state.lock(|state| state.link.filter(|current| current.reported).map(|current| current.handle))
     }
 
-    /// Clears the state after a reset: masks, advertising, the link.
+    /// Clears the state after a reset: masks, advertising, the link, the
+    /// host's buffer size, and the PDU gathered, which is overwritten.
     fn reset_state(&self) {
-        self.state.lock(|state| *state = State::new());
+        self.state.lock(|state| {
+            state.rx.clear();
+            *state = State::new();
+        });
         self.link.set_host_decides_params(true);
         while self.responses.try_receive().is_ok() {}
     }
@@ -791,28 +826,34 @@ impl Transport for Hci<'_> {
             if let Some(next) = self.next_output() {
                 break next;
             }
-            let acl = self.state.lock(|state| state.stash_acl.is_none());
+            let acl = self.state.lock(|state| !state.rx.is_complete());
             _ = select(self.link.output_changed(acl), self.written.wait()).await;
         };
-        let mut bytes = [0_u8; PACKET_MAX];
+        let mut bytes = [0_u8; READ_MAX];
         let (kind, len) = match output {
             Output::Event(packet) => {
                 let octets = packet.bytes();
                 bytes.get_mut(..octets.len()).unwrap_or_default().copy_from_slice(octets);
                 (PacketKind::Event, octets.len())
             },
-            Output::Acl(acl, handle) => {
-                let payload = acl.payload();
-                let flags = if acl.start() { PB_FIRST_FLUSHABLE } else { PB_CONTINUING };
-                let [first, second] = (handle | (flags << 12_u16)).to_le_bytes();
-                let [low, high] = payload.len().saturating_cast::<u16>().to_le_bytes();
-                let end = ACL_HEADER_LEN.saturating_add(payload.len());
-                if let Some((head, body)) =
-                    bytes.get_mut(..end).and_then(|target| target.split_first_chunk_mut::<ACL_HEADER_LEN>())
-                {
-                    *head = [first, second, low, high];
-                    body.copy_from_slice(payload);
-                }
+            Output::Acl(handle) => {
+                // The whole PDU in one packet: the first of an automatically
+                // flushable message, as the link layer receives no other.
+                let [first, second] = (handle | (PB_FIRST_FLUSHABLE << 12_u16)).to_le_bytes();
+                let end = self.state.lock(|state| {
+                    let pdu = state.rx.pdu().unwrap_or_default();
+                    let [low, high] = pdu.len().saturating_cast::<u16>().to_le_bytes();
+                    let packet_end = ACL_HEADER_LEN.saturating_add(pdu.len());
+                    if let Some((head, body)) =
+                        bytes.get_mut(..packet_end).and_then(|target| target.split_first_chunk_mut::<ACL_HEADER_LEN>())
+                    {
+                        *head = [first, second, low, high];
+                        body.copy_from_slice(pdu);
+                    }
+                    // Handed over: the gathered copy is overwritten.
+                    state.rx.clear();
+                    packet_end
+                });
                 (PacketKind::AclData, end)
             },
         };

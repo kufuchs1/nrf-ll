@@ -22,9 +22,9 @@ Be clear about what has run where:
 - **Host tests only:** the HCI transport and TrouBLE on top of it. The transport is tested command by command and
   event by event with `bt-hci`'s own types, and with TrouBLE's `main` itself on top
   ([`src/hci/trouble_tests.rs`](src/hci/trouble_tests.rs)): its initialisation, advertising, two links with ATT
-  requests and responses in fragments, a key request refused without a bond and answered with one, the encryption
-  and a key refresh, connection parameters, RSSI, PHY and data length, and both ways of disconnecting, with the link
-  layer's side played by the test. A complete TrouBLE peripheral with LE Secure Connections builds and links against
+  requests and responses in fragments, a malformed fragment sequence that leaves the link up, a key request refused
+  without a bond and answered with one, the encryption and a key refresh, connection parameters, RSSI, PHY and data
+  length, and both ways of disconnecting, with the link layer's side played by the test. A complete TrouBLE peripheral with LE Secure Connections builds and links against
   it ([`examples/trouble-peripheral`](examples/trouble-peripheral)). It has not run on a board yet.
 - **Builds and host tests, never on a chip:** the nRF52833, and LE Coded on it (the feature `coded-phy`).
 
@@ -142,6 +142,16 @@ Behaviour worth knowing:
   full, and the central sends it again. The host's read that frees a place in the full queue wakes the link layer,
   which then counts the room again before its next event, so the central's packets are taken there and do not wait
   another interval.
+- **Received data** reaches the host as whole L2CAP PDUs, each in one ACL packet marked as the first of an
+  automatically flushable message: the transport gathers the start and continuation fragments up to the length the
+  PDU's basic header announces, and overwrites its copy once the host read it. A fragment sequence that makes no PDU is
+  dropped and the link goes on: a start while a PDU is gathered drops that PDU, a continuation without a start is
+  dropped, and so is a PDU longer than its header announces, longer than the host takes, or whose fragments came under
+  different keys (next section). The host takes 251 octets with the header, or up to 255, the most `bt-hci`'s
+  `ExternalController` reads, if it announced that much with Host Buffer Size, as TrouBLE does; the transport does not
+  split a PDU for a host that announced less. TrouBLE would end the link on a stray start or continuation (`host.rs`
+  `handle_acl`); Zephyr's host drops them the same way (`conn.c` `bt_acl_recv`). Which channels a PDU may use stays the
+  host's to check.
 - **Handles** count up from 0 to 0x0EFF and wrap, so a command for a link that ended cannot reach the next one.
 - **Masked events** are answered as Zephyr's controller does: a masked Long Term Key Request gets the negative reply,
   a masked Remote Connection Parameter Request is rejected with Unsupported Remote Feature (0x1A). A link whose
@@ -181,7 +191,8 @@ The link layer's security does not depend on the host, and the transport keeps i
 - **Order of data and encryption.** The link layer stamps every received fragment with the key generation it was
   decrypted under: 0 for none, 1 for the key of the first encryption start, one more for each key refresh. The
   transport puts Encryption Change and Encryption Key Refresh Complete exactly between the data received before the
-  (new) key and the data received under it. A host that checks each request against the encryption state at the point
+  (new) key and the data received under it, PDU by PDU: a PDU whose fragments came under different keys is dropped, as
+  no place for the event would part them. A host that checks each request against the encryption state at the point
   it read the request can never take a write that arrived unencrypted, or under a key it has not yet seen confirmed,
   for one under the new key. Data under a key whose event never came, because the link ended first, is dropped.
   TrouBLE checks later: its ATT server checks a request against the link's state when the application handles it, so
@@ -348,6 +359,8 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
 ## Changes from nrf-ble
 
 - The host is gone; the HCI transport, the key generation on received data and the `embassy-crypto` driver are new.
+- The transport hands the host whole L2CAP PDUs and drops a fragment sequence that makes none, so a stray start or
+  continuation from the central no longer ends the link under TrouBLE; nrf-ble's host dropped such PDUs itself.
 - A radio start or turnaround armed after its time is a lost packet instead of a wait that never ends, in the
   connection, legacy and extended advertising and the scan response; an answer with different PHYs per direction
   whose start passed is not sent instead of ending the link with Hardware Failure (0x03).
@@ -416,8 +429,9 @@ every control opcode with every length in every encryption phase, and whole conn
 lengths, CRC and MIC failures while a host makes random requests through the link API and now and then leaves its
 queues full (`connection/tests/fuzz.rs`); and commands of every opcode with random, cut and mutated parameters and
 wrong length octets, and ACL packets with random handles, flags and length fields, into the HCI transport while the
-link layer's side starts and ends links (`hci/tests/fuzz.rs`). Nothing may panic, overflow or stop making progress,
-every command gets exactly one response that names it, and every event parses in `bt-hci`. The inputs come from a
+link layer's side starts and ends links and receives fragments, whole, cut short and stray (`hci/tests/fuzz.rs`).
+Nothing may panic, overflow or stop making progress, every command gets exactly one response that names it, every
+event parses in `bt-hci`, and every ACL packet for the host holds one whole PDU. The inputs come from a
 fixed xorshift generator (`src/test_rng.rs`) with fixed seeds, so every run is the same and a failure repeats.
 
 The crate follows the main branch of every dependency and commits no `Cargo.lock`.

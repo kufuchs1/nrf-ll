@@ -16,10 +16,10 @@
 
 extern crate alloc;
 
-use super::{Hci, PACKET_MAX, ReadError, SUCCESS, UNKNOWN_CONNECTION};
+use super::{Hci, READ_MAX, ReadError, SUCCESS, UNKNOWN_CONNECTION};
 use crate::{
     advertiser::Kind,
-    link::{AclOut, ConnectionParams, Event, LtkAnswer, Shared},
+    link::{ACL_IN_BUFFERS, AclOut, ConnectionParams, Event, LtkAnswer, Shared},
     pdu::{Llid, Peer},
 };
 use alloc::vec::Vec;
@@ -557,7 +557,7 @@ impl Transport for Recorder<'_> {
     where
         P: PacketToHost<'buffer>,
     {
-        let mut bytes = [0_u8; PACKET_MAX];
+        let mut bytes = [0_u8; READ_MAX];
         let raw: Raw = self.hci.read(&mut bytes).await?;
         let packet = bytes.get(..raw.len).unwrap_or_default();
         // Command Complete: code, length, commands allowed, opcode,
@@ -724,10 +724,10 @@ const fn read_request(handle: u16) -> [u8; 3] {
 }
 
 /// The central without a bond on its link: the MTU exchange, which the host
-/// answers itself, a read of the open value, of the long one, which goes
-/// out in fragments of up to `ACL_MAX` octets, with a request that came in
-/// two, a refused read of the secret one, and a key request the host has no
-/// key for; then it ends the link.
+/// answers itself, a malformed fragment sequence, a read of the open value, of
+/// the long one, which goes out in fragments of up to `ACL_MAX` octets, with a
+/// request that came in two, a refused read of the secret one, and a key
+/// request the host has no key for; then it ends the link.
 fn stranger_central(bench: Bench<'_>) -> impl Future<Output = ()> {
     let Bench { handles, log: _, seen: _, shared } = bench;
     let [mtu_low, mtu_high] = MTU.to_le_bytes();
@@ -737,6 +737,26 @@ fn stranger_central(bench: Bench<'_>) -> impl Future<Output = ()> {
         assert!(att_in(shared, &[ATT_MTU_REQUEST, mtu_low, mtu_high], 0, None), "the MTU request was not queued");
         let mtu = assert_some!(wait_for!(att_out(shared, &mut pdu)).await, "no MTU response");
         assert_eq!(mtu, [ATT_MTU_RESPONSE, mtu_low, mtu_high], "not the MTU asked for");
+        // A continuation without a start, a start that the next start cuts
+        // short, a PDU longer than the host takes and one longer than its
+        // header announces: `TrouBLE` ends the link on the first two
+        // (`host.rs` `handle_acl`), the transport drops them all, and the
+        // read after them is served.
+        let [open_low, open_high] = handles.open.to_le_bytes();
+        let malformed: [(Llid, &[u8]); 6] = [
+            (Llid::Continuation, &[ATT_READ_REQUEST, open_low, open_high]),
+            (Llid::Start, &[3, 0, 4, 0, ATT_READ_REQUEST]),
+            (Llid::Start, &[0x2C, 0x01, 4, 0, ATT_READ_REQUEST]),
+            (Llid::Continuation, &[open_low, open_high]),
+            (Llid::Start, &[3, 0, 4, 0, ATT_READ_REQUEST, open_low]),
+            (Llid::Continuation, &[open_high, 0]),
+        ];
+        for (llid, fragment) in malformed {
+            let queued = wait_for!(shared.push_acl_in(llid, fragment, 0).then_some(())).await;
+            assert_some!(queued, "the malformed fragment was not queued");
+        }
+        let drained = wait_for!((shared.acl_room() == ACL_IN_BUFFERS).then_some(())).await;
+        assert_some!(drained, "the malformed fragments were not read");
         assert!(att_in(shared, &read_request(handles.open), 0, None), "the read was not queued");
         let read = assert_some!(wait_for!(att_out(shared, &mut pdu)).await, "no read response");
         assert_eq!(read, [&[ATT_READ_RESPONSE][..], &OPEN].concat(), "not the open value");

@@ -750,7 +750,14 @@ impl Hci<'_> {
             },
             // No flow control towards the host: only off is accepted.
             SET_FLOW_CONTROL => Ok(done(opcode, if params.u8()? == 0 { SUCCESS } else { UNSUPPORTED })),
-            HOST_BUFFER_SIZE => Ok(done(opcode, SUCCESS)),
+            // The host's ACL packet length bounds the PDUs it gets
+            // (`reassembly::limit`); its packet count is of no use without
+            // flow control towards it.
+            HOST_BUFFER_SIZE => {
+                let host_acl = params.u16()?;
+                self.state.lock(|state| state.host_acl = host_acl);
+                Ok(done(opcode, SUCCESS))
+            },
             READ_PAYLOAD_TIMEOUT => {
                 let handle = params.u16()?;
                 let epoch = match self.epoch(handle) {

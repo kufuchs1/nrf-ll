@@ -19,7 +19,7 @@ use bt_hci::{
     ControllerToHostPacket,
     cmd::{
         Cmd,
-        controller_baseband::{Reset, SetEventMask, SetEventMaskPage2},
+        controller_baseband::{HostBufferSize, Reset, SetEventMask, SetEventMaskPage2},
         info::{ReadBdAddr, ReadLocalSupportedCmds},
         le::{
             LeAddDeviceToResolvingList,
@@ -117,7 +117,7 @@ struct Read {
     /// Octets used.
     len:    usize,
     /// The event parameters or the data.
-    octets: [u8; PACKET_MAX],
+    octets: [u8; READ_MAX],
 }
 
 impl Read {
@@ -128,14 +128,8 @@ impl Read {
     fn octets(&self) -> &[u8] { self.octets.get(..self.len).unwrap_or_default() }
 }
 
-/// An ACL packet on the handle 0 of one octet that starts a message.
-fn data(octet: u8) -> Read {
-    let mut octets = [0; PACKET_MAX];
-    if let Some(first) = octets.first_mut() {
-        *first = octet;
-    }
-    Read { kind: Kind::Acl(0, true), len: 1, octets }
-}
+/// An ACL packet on the handle 0 with the PDU [`pdu`] of `octet`.
+fn data(octet: u8) -> Read { whole(&pdu(octet)) }
 
 /// The first parameter octets of the next event: code and parameters up to
 /// four, `None` for data or nothing.
@@ -175,6 +169,18 @@ where
     }
 }
 
+/// The L2CAP PDU with `payload` on the ATT channel: the basic header and
+/// the payload.
+fn l2cap(payload: &[u8]) -> Vec<u8> {
+    let mut pdu = Vec::from(payload.len().saturating_cast::<u16>().to_le_bytes());
+    pdu.extend([4, 0]);
+    pdu.extend_from_slice(payload);
+    pdu
+}
+
+/// An L2CAP PDU of one octet on the ATT channel.
+const fn pdu(octet: u8) -> [u8; 5] { [1, 0, 4, 0, octet] }
+
 /// Polls `future` once: its output, `None` if it blocks.
 fn poll_once<F>(future: F) -> Option<F::Output>
 where
@@ -190,9 +196,9 @@ where
 /// The next packet the host reads, parsed by `bt-hci`, `None` if nothing
 /// waits.
 fn read(hci: &Hci<'_>) -> Option<Read> {
-    let mut buffer = [0; PACKET_MAX];
+    let mut buffer = [0; READ_MAX];
     let packet: ControllerToHostPacket<'_> = poll_once(hci.read(&mut buffer))?.ok()?;
-    let mut octets = [0; PACKET_MAX];
+    let mut octets = [0; READ_MAX];
     match packet {
         ControllerToHostPacket::Event(event) => {
             octets.get_mut(..event.data.len())?.copy_from_slice(event.data);
@@ -233,6 +239,46 @@ where
     P: PacketToController,
 {
     poll_once(hci.write(packet)).is_some_and(|result| result.is_ok())
+}
+
+/// Passes the central's `fragments`, each with its LLID and key
+/// generation, to the host as the link layer does, reading whenever the
+/// receive queue is full; returns what the host read.
+fn receive(hci: &Hci<'_>, shared: &Shared, fragments: &[(Llid, &[u8], u32)]) -> Vec<Read> {
+    let mut packets = Vec::new();
+    for &(llid, payload, key) in fragments {
+        let mut pushed = shared.push_acl_in(llid, payload, key);
+        while !pushed {
+            let packet = read(hci);
+            let idle = packet.is_none();
+            packets.extend(packet);
+            pushed = shared.push_acl_in(llid, payload, key);
+            assert!(pushed || !idle, "the receive queue stays full");
+        }
+    }
+    while let Some(packet) = read(hci) {
+        packets.push(packet);
+    }
+    packets
+}
+
+/// `pdu` in fragments of up to [`ACL_MAX`] octets under the key generation
+/// `key`, as the central sends it.
+fn split(pdu: &[u8], key: u32) -> Vec<(Llid, &[u8], u32)> {
+    pdu.chunks(ACL_MAX)
+        .enumerate()
+        .map(|(index, chunk)| (if index == 0 { Llid::Start } else { Llid::Continuation }, chunk, key))
+        .collect()
+}
+
+/// An ACL packet on the handle 0 with the whole PDU `pdu`: the first of an
+/// automatically flushable message.
+fn whole(pdu: &[u8]) -> Read {
+    let mut octets = [0; READ_MAX];
+    if let Some(target) = octets.get_mut(..pdu.len()) {
+        target.copy_from_slice(pdu);
+    }
+    Read { kind: Kind::Acl(0, true), len: pdu.len(), octets }
 }
 
 /// Starts a link on the link layer's side, from the central's resolvable
@@ -318,8 +364,8 @@ fn a_link_is_reported_with_its_addresses_and_ends_after_its_data() {
     let shared = Shared::new();
     let hci = initialised(&shared);
     connect(&shared);
-    assert!(shared.push_acl_in(Llid::Start, &[7], 0));
-    let mut buffer = [0; PACKET_MAX];
+    assert!(shared.push_acl_in(Llid::Start, &pdu(7), 0));
+    let mut buffer = [0; READ_MAX];
     let packet = assert_ok!(assert_some!(poll_once(hci.read::<ControllerToHostPacket<'_>>(&mut buffer))));
     let event = assert_some!(match packet {
         ControllerToHostPacket::Event(event) => HciEvent::try_from(event).ok(),
@@ -358,10 +404,10 @@ fn data_received_before_the_encryption_comes_before_its_event_and_data_after_it_
     assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
     // An unencrypted write, then the encryption, then data under its key,
     // which may overtake an event that waited for room.
-    assert!(shared.push_acl_in(Llid::Start, &[1], 0));
+    assert!(shared.push_acl_in(Llid::Start, &pdu(1), 0));
     assert!(shared.try_push_event(encrypted(false)));
     assert_eq!(read(&hci), Some(data(1)));
-    assert!(shared.push_acl_in(Llid::Start, &[2], 1));
+    assert!(shared.push_acl_in(Llid::Start, &pdu(2), 1));
     assert_eq!(event_head(&hci), Some((0x08, [0, 0, 0, 1])));
     assert_eq!(read(&hci), Some(data(2)));
     assert_eq!(read(&hci), None);
@@ -377,7 +423,7 @@ fn reading_from_a_full_receive_queue_wakes_the_link_layer() {
     connect(&shared);
     assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
     for octet in (1..).take(ACL_IN_BUFFERS) {
-        assert!(shared.push_acl_in(Llid::Start, &[octet], 0));
+        assert!(shared.push_acl_in(Llid::Start, &pdu(octet), 0));
     }
     assert_eq!(shared.acl_room(), 0);
     _ = shared.take_wakeup();
@@ -394,16 +440,16 @@ fn encrypted_data_waits_for_an_encryption_event_still_on_its_way() {
     let hci = initialised(&shared);
     connect(&shared);
     assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
-    assert!(shared.push_acl_in(Llid::Start, &[2], 1));
+    assert!(shared.push_acl_in(Llid::Start, &pdu(2), 1));
     assert_eq!(read(&hci), None);
     assert!(shared.try_push_event(encrypted(false)));
     assert_eq!(event_head(&hci), Some((0x08, [0, 0, 0, 1])));
     assert_eq!(read(&hci), Some(data(2)));
     // A key refresh: data under the old key before its event, under the new
     // one after it.
-    assert!(shared.push_acl_in(Llid::Start, &[3], 1));
+    assert!(shared.push_acl_in(Llid::Start, &pdu(3), 1));
     assert!(shared.try_push_event(encrypted(true)));
-    assert!(shared.push_acl_in(Llid::Start, &[4], 2));
+    assert!(shared.push_acl_in(Llid::Start, &pdu(4), 2));
     assert_eq!(read(&hci), Some(data(3)));
     assert_eq!(event_head(&hci), Some((0x30, [0, 0, 0, 0])));
     assert_eq!(read(&hci), Some(data(4)));
@@ -415,7 +461,7 @@ fn data_of_a_key_whose_event_never_came_is_dropped_with_the_link() {
     let hci = initialised(&shared);
     connect(&shared);
     assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
-    assert!(shared.push_acl_in(Llid::Start, &[2], 1));
+    assert!(shared.push_acl_in(Llid::Start, &pdu(2), 1));
     assert_eq!(read(&hci), None);
     shared.set_connected(false);
     assert!(shared.try_push_event(Event::Disconnected(0x08)));
@@ -432,8 +478,8 @@ fn data_waiting_for_a_key_never_holds_up_the_end_of_its_link() {
     // Two fragments under a key whose event the link layer could not queue,
     // then the link ends: the link layer waits until the host read all data
     // before it reports the end.
-    assert!(shared.push_acl_in(Llid::Start, &[2], 1));
-    assert!(shared.push_acl_in(Llid::Start, &[3], 1));
+    assert!(shared.push_acl_in(Llid::Start, &pdu(2), 1));
+    assert!(shared.push_acl_in(Llid::Start, &pdu(3), 1));
     assert_eq!(read(&hci), None);
     shared.set_connected(false);
     assert_eq!(read(&hci), None);
@@ -474,7 +520,7 @@ fn encryption_change_stays_v1_with_v2_unmasked_as_trouble_handles_v1_alone() {
     connect(&shared);
     assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
     assert!(shared.try_push_event(encrypted(false)));
-    let mut buffer = [0; PACKET_MAX];
+    let mut buffer = [0; READ_MAX];
     let packet = assert_ok!(assert_some!(poll_once(hci.read::<ControllerToHostPacket<'_>>(&mut buffer))));
     let change = assert_some!(match packet {
         ControllerToHostPacket::Event(event) => {
@@ -499,7 +545,7 @@ fn a_reader_already_waiting_wakes_for_a_command_response() {
     let counter = Arc::new(Counter(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&counter));
     let mut context = Context::from_waker(&waker);
-    let mut buffer = [0; PACKET_MAX];
+    let mut buffer = [0; READ_MAX];
     let mut reading = pin!(hci.read::<ControllerToHostPacket<'_>>(&mut buffer));
     assert!(reading.as_mut().poll(&mut context).is_pending());
     assert!(write(&hci, &SetEventMask::new(EventMask::new().enable_le_meta(true))));
@@ -751,6 +797,8 @@ fn a_connection_update_needs_the_central_procedure() {
 fn a_reset_clears_the_masks_and_the_link() {
     let shared = Shared::new();
     let hci = initialised(&shared);
+    assert_eq!(raw_status(&hci, 0x0C33, &[0xFF, 0, 0, 1, 0, 0, 0]), Some(SUCCESS));
+    assert_eq!(hci.state.lock(|state| state.host_acl), 0xFF);
     connect(&shared);
     assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
     let command = Reset::new();
@@ -761,6 +809,7 @@ fn a_reset_clears_the_masks_and_the_link() {
     shared.complete_reset();
     assert!(reset.as_mut().poll(&mut context).is_ready());
     assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x0E));
+    assert_eq!(hci.state.lock(|state| state.host_acl), 0);
     // The default event mask leaves the LE Meta event out: the link is not
     // reported, nor its end.
     connect(&shared);
@@ -857,5 +906,139 @@ fn an_acl_packet_longer_than_any_the_controller_takes_is_dropped() {
     packet.resize(len.strict_add(ACL_HEADER_LEN), 1);
     assert!(write(&hci, &Raw::<true>(packet)));
     assert!(!shared.has_acl_out());
+    assert_eq!(read(&hci), None);
+}
+
+#[test]
+fn fragments_reach_the_host_as_one_pdu() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    // The header itself in two fragments.
+    let message = l2cap(&[1, 2, 3, 4, 5, 6, 7]);
+    let (head, rest) = message.split_at(2);
+    let (middle, tail) = rest.split_at(4);
+    let fragments = [(Llid::Start, head, 0), (Llid::Continuation, middle, 0), (Llid::Continuation, tail, 0)];
+    assert_eq!(receive(&hci, &shared, &fragments), [whole(&message)]);
+    // A PDU without payload is complete with its header.
+    let empty = l2cap(&[]);
+    assert_eq!(receive(&hci, &shared, &[(Llid::Start, &empty, 0)]), [whole(&empty)]);
+}
+
+#[test]
+fn a_start_while_a_pdu_is_gathered_drops_that_pdu() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    let (first, second) = (l2cap(&[1; 6]), l2cap(&[2; 3]));
+    let (head, tail) = first.split_at(5);
+    // The first PDU's rest, after the second, has no start.
+    let fragments = [(Llid::Start, head, 0), (Llid::Start, second.as_slice(), 0), (Llid::Continuation, tail, 0)];
+    assert_eq!(receive(&hci, &shared, &fragments), [whole(&second)]);
+    // The link goes on.
+    assert_eq!(receive(&hci, &shared, &[(Llid::Start, &first, 0)]), [whole(&first)]);
+}
+
+#[test]
+fn a_continuation_without_a_start_is_dropped() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    let message = l2cap(&[3; 4]);
+    let fragments = [(Llid::Continuation, message.as_slice(), 0), (Llid::Start, message.as_slice(), 0)];
+    assert_eq!(receive(&hci, &shared, &fragments), [whole(&message)]);
+    // Nor does one after a complete PDU continue it.
+    let after = [(Llid::Start, message.as_slice(), 0), (Llid::Continuation, &[5, 5][..], 0)];
+    assert_eq!(receive(&hci, &shared, &after), [whole(&message)]);
+}
+
+#[test]
+fn a_pdu_longer_than_its_header_announces_is_dropped() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    let message = l2cap(&[4; 2]);
+    // In one fragment, and in two, with a continuation after the drop.
+    let longer = [message.as_slice(), &[9]].concat();
+    let fragments = [
+        (Llid::Start, longer.as_slice(), 0),
+        (Llid::Start, message.get(..5).unwrap_or_default(), 0),
+        (Llid::Continuation, &[4, 9][..], 0),
+        (Llid::Continuation, &[9][..], 0),
+        (Llid::Start, message.as_slice(), 0),
+    ];
+    assert_eq!(receive(&hci, &shared, &fragments), [whole(&message)]);
+}
+
+#[test]
+fn a_pdu_longer_than_the_host_takes_is_dropped() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    // PDUs of 251, 252, 255 and 256 octets with their headers.
+    let [up_to_251, beyond_251, up_to_255, beyond_255] = [251, 252, 255, 256].map(|len| l2cap(&vec![5; len - 4]));
+    let received = |pdu: &[u8]| receive(&hci, &shared, &split(pdu, 0));
+    // Any host gets 251 octets, also one that announced less.
+    assert_eq!(received(&up_to_251), [whole(&up_to_251)]);
+    assert_eq!(received(&beyond_251), Vec::new());
+    assert_eq!(raw_status(&hci, 0x0C33, &[27, 0, 0, 1, 0, 0, 0]), Some(SUCCESS));
+    assert_eq!(received(&up_to_251), [whole(&up_to_251)]);
+    assert_eq!(received(&beyond_251), Vec::new());
+    // One that announced 255, as `TrouBLE` does, gets 255, the most
+    // `ExternalController` takes.
+    assert_eq!(status_of(&hci, &HostBufferSize::new(255, 0, 1, 0)), Some(SUCCESS));
+    assert_eq!(received(&beyond_251), [whole(&beyond_251)]);
+    assert_eq!(received(&up_to_255), [whole(&up_to_255)]);
+    assert_eq!(status_of(&hci, &HostBufferSize::new(1000, 0, 1, 0)), Some(SUCCESS));
+    assert_eq!(received(&beyond_255), Vec::new());
+    assert_eq!(received(&up_to_255), [whole(&up_to_255)]);
+}
+
+#[test]
+fn a_pdu_whose_fragments_came_under_different_keys_is_dropped() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    let (before, after) = (l2cap(&[6; 4]), l2cap(&[7; 4]));
+    let (head, tail) = before.split_at(5);
+    // The start before the encryption started, the rest under its key: the
+    // host would take the PDU as received after its Encryption Change.
+    assert!(shared.push_acl_in(Llid::Start, head, 0));
+    assert!(shared.try_push_event(encrypted(false)));
+    assert_eq!(event_head(&hci), Some((0x08, [0, 0, 0, 1])));
+    let fragments = [(Llid::Continuation, tail, 1), (Llid::Start, after.as_slice(), 1)];
+    assert_eq!(receive(&hci, &shared, &fragments), [whole(&after)]);
+    // Across a key refresh, with all of it queued before the host reads.
+    assert!(shared.push_acl_in(Llid::Start, head, 1));
+    assert!(shared.try_push_event(encrypted(true)));
+    assert!(shared.push_acl_in(Llid::Continuation, tail, 2));
+    assert_eq!(event_head(&hci), Some((0x30, [0, 0, 0, 0])));
+    assert_eq!(read(&hci), None);
+    assert_eq!(receive(&hci, &shared, &[(Llid::Start, &after, 2)]), [whole(&after)]);
+}
+
+#[test]
+fn whole_pdus_keep_the_encryption_event_between_the_data_before_and_after_it() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    let (before, after) = (l2cap(&[1; 4]), l2cap(&[2; 4]));
+    let ((before_head, before_tail), (after_head, after_tail)) = (before.split_at(3), after.split_at(6));
+    assert!(shared.push_acl_in(Llid::Start, before_head, 0));
+    assert!(shared.push_acl_in(Llid::Continuation, before_tail, 0));
+    assert!(shared.try_push_event(encrypted(false)));
+    assert_eq!(read(&hci), Some(whole(&before)));
+    // The PDU after the event is complete before the host reads the event.
+    assert!(shared.push_acl_in(Llid::Start, after_head, 1));
+    assert!(shared.push_acl_in(Llid::Continuation, after_tail, 1));
+    assert_eq!(event_head(&hci), Some((0x08, [0, 0, 0, 1])));
+    assert_eq!(read(&hci), Some(whole(&after)));
     assert_eq!(read(&hci), None);
 }

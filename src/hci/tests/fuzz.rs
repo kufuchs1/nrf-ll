@@ -4,7 +4,8 @@
 //! packets with random handles, flags and length fields, while the link
 //! layer's side starts and ends links, receives data and asks for keys.
 //! Nothing may panic; every command gets exactly one Command Complete or
-//! Command Status, which names it, and every event parses.
+//! Command Status, which names it, every event parses, and every ACL packet
+//! for the host holds one whole L2CAP PDU.
 
 extern crate alloc;
 
@@ -15,7 +16,7 @@ use crate::{
     test_rng::Rng,
 };
 use alloc::{vec, vec::Vec};
-use bt_hci::{ControllerToHostPacket, event::Event as HciEvent};
+use bt_hci::{ControllerToHostPacket, data::AclPacketBoundary, event::Event as HciEvent};
 use core::{
     pin::pin,
     task::{Context, Poll, Waker},
@@ -151,15 +152,23 @@ fn command(rng: &mut Rng, corpus: &[(u16, Vec<u8>)]) -> (u16, Vec<u8>) {
     (opcode, packet)
 }
 
-/// Reads every packet that waits for the host: each event must parse, and
-/// the Command Complete and Command Status events among them, each allowing
-/// one command packet, must name the opcodes `expected`.
+/// Reads every packet that waits for the host: each event must parse, the
+/// Command Complete and Command Status events among them, each allowing one
+/// command packet, must name the opcodes `expected`, and each ACL packet
+/// must hold one whole L2CAP PDU.
 fn read_all(hci: &Hci<'_>, expected: &[u16]) {
     let mut responses = Vec::new();
     loop {
-        let mut buffer = [0; PACKET_MAX];
+        let mut buffer = [0; READ_MAX];
         let Some(result) = poll_once(hci.read::<ControllerToHostPacket<'_>>(&mut buffer)) else { break };
-        let ControllerToHostPacket::Event(event) = assert_ok!(result) else { continue };
+        let packet = assert_ok!(result);
+        if let ControllerToHostPacket::Acl(acl) = packet {
+            let data = acl.data();
+            let announced = data.first_chunk::<2>().map(|&length| usize::from(u16::from_le_bytes(length)));
+            assert_eq!(announced.map(|len| len.saturating_add(4)), Some(data.len()), "not a whole PDU: {data:?}");
+            assert!(acl.boundary_flag() == AclPacketBoundary::FirstFlushable && data.len() <= PDU_MAX);
+        }
+        let ControllerToHostPacket::Event(event) = packet else { continue };
         let (code, params) = (event.kind.0, event.data.to_vec());
         assert!(HciEvent::try_from(event).is_ok(), "an event that does not parse: {code:#04X} {params:?}");
         if matches!(code, 0x0E | 0x0F) {
@@ -226,7 +235,17 @@ fn link_layer(rng: &mut Rng, shared: &Shared, connected: &mut bool) {
         1 | 2 => {
             let len = rng.below(ACL_MAX).saturating_add(1);
             let llid = if rng.one_in(2) { Llid::Start } else { Llid::Continuation };
-            _ = shared.push_acl_in(llid, &rng.bytes(len), u32::try_from(rng.below(3)).unwrap_or(0));
+            let mut payload = rng.bytes(len);
+            // Half the starts announce a short PDU, and hold no more than it:
+            // complete in one fragment or more, or cut short.
+            if llid == Llid::Start && rng.one_in(2) {
+                let announced = rng.below(60);
+                payload.truncate(announced.saturating_add(4));
+                if let Some(length) = payload.first_chunk_mut::<2>() {
+                    *length = announced.saturating_cast::<u16>().to_le_bytes();
+                }
+            }
+            _ = shared.push_acl_in(llid, &payload, u32::try_from(rng.below(3)).unwrap_or(0));
         },
         3 => _ = shared.request_ltk(rng.bytes(8).try_into().unwrap_or_default(), [rng.byte(), rng.byte()]),
         4 => {
