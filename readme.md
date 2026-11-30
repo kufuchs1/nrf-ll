@@ -221,6 +221,15 @@ host side.
   and LE ping. A link whose central sends nothing in its first six
   intervals ends with 0x3E; the supervision timeout runs from the central's first packet, and starts again with the
   new timeout at the instant of a connection update (Core, Vol 6, Part B, 5.1.1; as Zephyr).
+- **What the central sends** is taken as Zephyr takes it. A central's `LL_PHY_REQ` is answered with `LL_PHY_RSP` and
+  our preferences also when it names no PHY this side has; the central then picks from both (Core, Vol 6, Part B,
+  5.1.10). The reserved channel map bits 37 to 39 of a `CONNECT_IND`, `AUX_CONNECT_REQ` or `LL_CHANNEL_MAP_IND` are
+  ignored and cleared, and do not count toward the two channels a map needs. A PDU of the reserved LLID 0b00 is
+  acknowledged and dropped, and so is any PDU without payload, whatever its LLID: it carries no MIC on an encrypted
+  link (2.4), uses no packet counter, and reaches neither the host nor the control procedures, in every encryption
+  phase. A control PDU is acknowledged only while the queue towards the air has a place for its answer beside those
+  of the control PDUs still waiting and one kept for this side's own PDUs; otherwise the central sends it again, so a
+  central that withholds its acknowledgements cannot overflow the queue and end the link with 0x22.
 - **The answer within 150 µs:** two transmit slots hold the PDU on the air and the next one, copied and, on an
   encrypted link, sealed before the event. The answer only decides, switches the slot and patches the header flags,
   which the MIC does not cover. An answer that comes too late resends the previous PDU with its previous flags, which
@@ -302,6 +311,11 @@ a `Connection` 1248 and the link layer task's future 2120 on thumbv6m ([`src/chi
   response that names the central's own PHY procedure no longer ends it.
 - A PDU the encryption procedure does not allow ends the link with MIC Failure (0x3D) instead of 0x24.
 - An encryption event the link layer held back for lack of room is queued before the link's end is reported.
+- A central's `LL_PHY_REQ` that names no PHY this side has gets `LL_PHY_RSP` instead of `LL_REJECT_EXT_IND` with
+  0x20. Reserved channel map bits no longer refuse a connection request or end the link, and are cleared from the
+  map `ConnectInd` hands on. A PDU of the reserved LLID, or a Start or Control PDU without payload, is acknowledged and
+  dropped instead of ending the link with 0x1E. A control PDU without a queue place for its answer, counting those of
+  the PDUs still waiting, is not acknowledged instead of overflowing the queue.
 
 ## Bring-up
 

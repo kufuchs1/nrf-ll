@@ -7,6 +7,7 @@ mod central;
 
 use super::{encryption::KeyLookup, *};
 use crate::{
+    channel::Hopping,
     link::{self, Epoch, Link, ParamRange},
     pdu::BUFFER_LEN,
 };
@@ -405,16 +406,97 @@ fn new_authenticated_packet_acknowledges_acl() {
 
 #[test]
 fn malformed_data_packets_fail_closed() {
-    // Payloads up to 251 octets fit the receive buffer, whatever the
-    // negotiated length; with a MIC no length field can exceed it. The
-    // reserved LLID is dropped instead, but not past the length limit.
-    for (header, len, encrypted) in [(0, 252, false), (2, 0, false), (3, 0, true), (2, 252, false)] {
+    // Payloads up to the receive buffer's octets, whatever the negotiated
+    // length; with a MIC no length field can exceed it. The reserved LLID is
+    // dropped instead, but not past the length limit.
+    let plain = ACL_MAX.strict_add(1);
+    let sealed = plain.strict_add(MIC_LEN);
+    for (header, octets, encrypted) in [(2, plain, false), (0, plain, false), (3, plain, false), (2, sealed, true)] {
+        // A sealed length the length field cannot hold cannot arrive.
+        let Ok(len) = u8::try_from(octets) else { continue };
         let mut link = connection();
         link.encryption.phase = if encrypted { Phase::Encrypted } else { Phase::Plain };
         assert_eq!(link.receive(header, len, true, 999, &Shared::new()), None);
         assert_eq!(link.abort, Some(ERROR_INVALID_PARAMETERS));
         assert!(!link.seq.received && !link.seq.sn && !link.seq.nesn);
     }
+}
+
+/// Receives the PDU of `header` and `payload` on `link` and processes it.
+/// Returns whether it was taken as new.
+fn receive_pdu(link: &mut Connection, header: u8, payload: &[u8], shared: &Shared) -> Option<bool> {
+    let mut rx = PacketBuffer::ZERO;
+    rx.0[0] = header;
+    rx.0[1] = u8::try_from(payload.len()).ok()?;
+    rx.0.get_mut(DATA_HEADER_LEN..DATA_HEADER_LEN.strict_add(payload.len()))?.copy_from_slice(payload);
+    let taken = link.receive(header, rx.0[1], true, 999, shared)?;
+    if link.seq.received {
+        link.stash(&rx, false, shared);
+    }
+    link.process(shared);
+    Some(taken)
+}
+
+/// A PDU without payload carries no MIC on an encrypted link, whatever its
+/// LLID (Core, Vol 6, Part B, 2.4): a Start, a Control or a reserved one is
+/// acknowledged and dropped like the empty PDU, as Zephyr's `isr_rx_pdu`
+/// enqueues only a PDU with a payload. It uses no CCM counter, takes no room,
+/// reaches neither the host nor the control procedures, and ends the link in
+/// no encryption phase.
+#[test]
+fn pdus_without_payload_are_acknowledged_and_dropped_in_every_phase() {
+    let lookup = KeyLookup { ediv: [0; 2], rand: [0; 8] };
+    let phases = [
+        Phase::Plain,
+        Phase::Encrypted,
+        Phase::AwaitingEntropy(lookup),
+        Phase::AwaitingKey(lookup, true),
+        Phase::AwaitingPauseResponse,
+        Phase::AwaitingStartResponse,
+        Phase::Paused,
+        Phase::Pausing,
+        Phase::Starting,
+    ];
+    for (index, phase) in phases.into_iter().enumerate() {
+        for header in [0, Llid::Continuation.bits(), Llid::Start.bits(), Llid::Control.bits()] {
+            let shared = Shared::new();
+            let mut link = connection();
+            link.encryption.phase = phase;
+            link.encryption.rx_counter = 7;
+            link.prepare_room(&shared);
+            let room = (link.room.acl, link.room.control);
+            let mut rx = PacketBuffer::ZERO;
+            rx.0[0] = header;
+            assert_eq!(link.receive(header, 0, false, 999, &shared), Some(true), "{index} {header}");
+            assert_eq!(link.abort, None, "{index} {header}");
+            assert!(link.seq.nesn && link.seq.received, "acknowledged");
+            assert_eq!((link.room.acl, link.room.control), room, "takes no room");
+            link.stash(&rx, phase.rx_on(), &shared);
+            link.process(&shared);
+            assert_eq!(link.abort, None, "{index} {header}");
+            assert_eq!(link.encryption.rx_counter, 7);
+            assert!(link.pending.is_empty() && link.queue.is_empty(), "{index} {header}");
+            assert!(shared.take_acl_in().is_none(), "{index} {header}");
+            assert!(link.encryption.phase == phase);
+        }
+    }
+}
+
+/// A Control PDU without payload changes nothing that follows: unlike one
+/// with an opcode, it leaves the event open for the central's next packet.
+#[test]
+fn an_empty_control_pdu_keeps_the_event_open() {
+    let shared = Shared::new();
+    let mut link = connection();
+    link.prepare_room(&shared);
+    let decision = assert_some!(link.decide(Some((Llid::Control.bits() | MD, 0, true)), At(1000), true, &shared));
+    assert!(decision.follow.more);
+    assert_eq!(link.abort, None);
+    // One with an opcode closes it.
+    let mut other = connection();
+    other.prepare_room(&shared);
+    let closing = assert_some!(other.decide(Some((Llid::Control.bits() | MD, 1, true)), At(1000), true, &shared));
+    assert!(!closing.follow.more);
 }
 
 #[test]
@@ -476,6 +558,20 @@ fn controls_require_exact_lengths_and_valid_parameters() {
     link.handle_control(&[OP_CHANNEL_MAP_IND, 0, 0, 0, 0, 0, 6, 0], false);
     assert_eq!(link.abort, Some(ERROR_INVALID_PARAMETERS));
     assert!(link.channel_update.is_none());
+}
+
+/// A channel map update whose reserved bits 37 to 39 are set takes the
+/// channels it names, as one without them: the bits are ignored on receipt.
+#[test]
+fn a_channel_map_update_ignores_its_reserved_bits() {
+    let mut link = connection();
+    link.handle_control(&[OP_CHANNEL_MAP_IND, 3, 0, 0, 0, 0xE0, 10, 0], false);
+    assert_eq!(link.abort, None);
+    let (map, instant) = assert_some!(link.channel_update);
+    assert_eq!(instant, 10);
+    // Channel selection algorithm 2 hops over channels 0 and 1 only.
+    let mut hopping = Hopping::csa2(0x9A32_8370);
+    assert!((0..=u16::MAX).all(|counter| hopping.channel(&map, counter) <= 1));
 }
 
 #[test]
@@ -934,6 +1030,28 @@ fn the_peripheral_asks_for_2m_once_encrypted_and_answers_a_central_request() {
     assert!(matches!(link.phy_request, Request::Requested(_)));
 }
 
+/// A central's `LL_PHY_REQ` is answered with an `LL_PHY_RSP` of our
+/// preferences also when it names no PHY this side has, or none at all: the
+/// central picks the PHYs from both (Core, Vol 6, Part B, 5.1.10).
+#[test]
+fn a_phy_request_without_a_phy_of_ours_gets_our_preferences() {
+    // LE Coded's bit without the feature, a reserved bit, no bit.
+    let unknown = if cfg!(feature = "coded-phy") { 0x08 } else { 0x04 };
+    for [tx, rx] in [[unknown, unknown], [0x80, 0x80], [0, 0], [unknown, 0x01]] {
+        let mut link = encrypted();
+        link.preferred_phys = [2, 2];
+        link.handle_control(&[OP_PHY_REQ, tx, rx], true);
+        assert_eq!(link.abort, None);
+        let answer = assert_some!(link.queue.front()).data;
+        if chip::PHY_2M {
+            assert_eq!(answer[..3], [OP_PHY_RSP, 2, 2]);
+            assert!(matches!(link.phy_request, Request::Requested(_)));
+        } else {
+            assert_eq!(answer[..2], [OP_UNKNOWN_RSP, OP_PHY_REQ]);
+        }
+    }
+}
+
 #[cfg(feature = "coded-phy")]
 #[test]
 fn le_coded_is_a_feature_and_a_phy_the_peripheral_offers_and_takes() {
@@ -1155,6 +1273,51 @@ fn a_control_pdu_waits_unacknowledged_while_its_answer_finds_no_room() {
     assert_eq!(link.seq.nesn, unchanged);
     assert!(!link.seq.received);
     assert_eq!(link.abort, None);
+}
+
+/// The answers of the control PDUs that still wait for processing count
+/// towards the queue as well: with one answer queued and two PDUs waiting,
+/// [`QUEUE_RESERVE`] leaves no place for another.
+#[test]
+fn control_pdus_waiting_for_processing_take_their_answers_places() {
+    let shared = Shared::new();
+    let mut link = connection();
+    link.enqueue(Llid::Control, &[OP_PING_RSP]);
+    for _ in 0_u8..2 {
+        assert_some!(link.pending.push_mut()).bytes[0] = Llid::Control.bits();
+    }
+    link.prepare_room(&shared);
+    assert_eq!(link.room.control, 0);
+    let mut fewer = connection();
+    fewer.enqueue(Llid::Control, &[OP_PING_RSP]);
+    assert_some!(fewer.pending.push_mut()).bytes[0] = Llid::Control.bits();
+    fewer.prepare_room(&shared);
+    assert_eq!(fewer.room.control, 1);
+}
+
+/// A central that withholds its acknowledgements but keeps sending control
+/// PDUs has them refused, not acknowledged, once the answers would fill
+/// the queue but for its reserve: the link stays, and each PDU taken got
+/// its answer.
+#[test]
+fn control_pdus_without_a_place_for_their_answer_are_not_acknowledged() {
+    let shared = Shared::new();
+    let mut link = connection();
+    for _ in 0..10_u8 {
+        // New from the central, acknowledging nothing of ours.
+        let sn = if link.seq.nesn { SN } else { 0 };
+        let nesn = if link.seq.sn { NESN } else { 0 };
+        _ = receive_pdu(&mut link, Llid::Control.bits() | sn | nesn, &[OP_PING_REQ], &shared);
+        assert_eq!(link.abort, None);
+    }
+    assert_eq!(link.queue.len(), QUEUE_LEN - QUEUE_RESERVE);
+    // Taken, the central's next PDU goes again once a place is free.
+    link.queue.drop_front();
+    let before = link.seq.nesn;
+    let sn = if link.seq.nesn { SN } else { 0 };
+    _ = receive_pdu(&mut link, Llid::Control.bits() | sn, &[OP_PING_REQ], &shared);
+    assert_ne!(link.seq.nesn, before);
+    assert_eq!(link.queue.len(), QUEUE_LEN - QUEUE_RESERVE);
 }
 
 #[test]
@@ -2048,6 +2211,26 @@ fn a_pdu_with_the_reserved_llid_is_acknowledged_and_dropped() {
     assert!(shared.take_acl_in().is_none());
     assert!(link.pending.is_empty());
     assert!(link.queue.is_empty());
+    // Encrypted with a valid MIC, a reserved one uses its packet counter.
+    let mut sealed = encrypted();
+    rx = PacketBuffer::ZERO;
+    rx.0[1] = 5;
+    sealed.rx_plain.bytes_mut()[..4].copy_from_slice(&[0, 1, 0, 0x42]);
+    assert_eq!(sealed.receive(0, 5, true, 999, &shared), Some(true));
+    sealed.stash(&rx, true, &shared);
+    sealed.process(&shared);
+    assert_eq!((sealed.abort, sealed.encryption.rx_counter), (None, 1));
+    assert!(shared.take_acl_in().is_none() && sealed.queue.is_empty());
+    // While encryption starts or pauses, one with a payload ends the link,
+    // as data does there and as Zephyr does.
+    let lookup = KeyLookup { ediv: [0; 2], rand: [0; 8] };
+    for phase in [Phase::AwaitingKey(lookup, true), Phase::Paused] {
+        let mut ending = connection();
+        ending.encryption.phase = phase;
+        _ = receive_pdu(&mut ending, 0, &[0x5A], &shared);
+        assert_eq!(ending.abort, Some(ERROR_MIC_FAILURE));
+        assert!(!ending.seq.nesn && ending.queue.is_empty() && shared.take_acl_in().is_none());
+    }
 }
 
 /// Receives a control PDU of 40 octets with the opcode `opcode` on `link`

@@ -44,7 +44,7 @@ use crate::{
         Shared,
     },
     maintenance,
-    pdu::{ConnectInd, LLID_MASK, Llid, NESN, ParamCheck, SN, concat_into, field, valid_channel_map},
+    pdu::{ConnectInd, LLID_MASK, Llid, NESN, ParamCheck, SN, concat_into, field, used_channel_map, valid_channel_map},
     power_control::{DEFAULT_LEVEL, LEVELS_DBM, PowerControl},
     radio::{PacketBuffer, Phy, Radio, TURNAROUND_IN_ANSWER, Turn, Turnaround},
 };
@@ -197,10 +197,6 @@ const OP_PHY_REQ: u8 = 0x16;
 const OP_PHY_RSP: u8 = 0x17;
 /// PHY change at an instant.
 const OP_PHY_UPDATE_IND: u8 = 0x18;
-/// Bits of a PHY bit field that name a PHY this side has, from bit 0: LE
-/// 1M and LE 2M, and with the feature `coded-phy` LE Coded. A central's PHY
-/// preferences without any of them are refused.
-const PHY_BITS: u32 = if cfg!(feature = "coded-phy") { 3 } else { 2 };
 /// PHYs this side prefers for both directions: LE 2M where the radio has
 /// it.
 const PREFERRED_PHYS: u8 = if chip::PHY_2M { 0x02 } else { 0x01 };
@@ -216,6 +212,15 @@ const NO_DRIFT: (i32, Micros) = (0, Micros::ZERO);
 const MD: u8 = 0x10;
 /// Queued PDUs.
 const QUEUE_LEN: usize = 4;
+/// Places of the queue that answers to the central's control PDUs leave
+/// free, for a PDU this side queues on its own: our `LL_START_ENC_REQ`
+/// behind the `LL_ENC_RSP` that answered the central's request, the
+/// termination the host asks for, or the deferred answer to a parameter
+/// request. A central that withholds its acknowledgements but keeps
+/// sending control PDUs has them refused before the queue fills up
+/// ([`Connection::prepare_room`]); the queue ending the link when it is
+/// full anyway ([`Connection::enqueue`]) is the last resort.
+const QUEUE_RESERVE: usize = 1;
 /// Extra listening before the earliest expected packet.
 const RX_MARGIN_US: Micros = Micros(30);
 /// Extra listening after the latest expected access address.
@@ -1371,13 +1376,20 @@ impl Connection {
     /// the previous CCM counter and must not be delivered or consume another
     /// nonce, as in the Core receive sequence and Zephyr. Returns whether it
     /// is a duplicate, or `None` if it ends the link.
+    ///
+    /// A PDU of the reserved LLID 0b00 is acknowledged and dropped, as
+    /// Zephyr drops it (`ull_conn_rx` in `ull_conn.c`); one with a payload
+    /// uses its CCM counter on an encrypted link. So is any PDU without
+    /// payload, whatever its LLID: a zero-length payload carries no MIC on an
+    /// encrypted link (Core, Vol 6, Part B, 2.4), uses no CCM counter and
+    /// takes no room, as Zephyr's `isr_rx_pdu` (`lll_conn.c`) acknowledges it
+    /// and enqueues only a PDU whose length is not zero: an empty Start never
+    /// reaches the host and an empty Control no control procedure, in every
+    /// encryption phase.
     const fn classify(&mut self, header: u8, len: u8, mic_ok: bool, address: At) -> Option<bool> {
         let llid = header & LLID_MASK;
         let maximum = ACL_MAX.saturating_add(if self.encryption.phase.rx_on() { MIC_LEN } else { 0 });
-        // LLID 00 is reserved (Core, Vol 6, Part B, 2.4): such a PDU is
-        // acknowledged and dropped, as in Zephyr (`ull_conn_rx` in
-        // `ull_conn.c`), not taken as an empty start or control PDU.
-        if usize::from(len) > maximum || (len == 0 && llid != Llid::Continuation.bits() && llid != 0) {
+        if usize::from(len) > maximum {
             self.abort = Some(ERROR_INVALID_PARAMETERS);
             return None;
         }
@@ -1391,9 +1403,11 @@ impl Connection {
             return None;
         }
         // Once the central asked to start or pause encryption, it sends no
-        // data until encryption runs again (Core, Vol 6, Part B, 5.1.3). Data
-        // now could be plain text injected into a link the host trusts as
-        // encrypted: end the link before acknowledging it.
+        // data until encryption runs again (Core, Vol 6, Part B, 5.1.3), nor
+        // a payload of the reserved LLID, which Zephyr ends the link for then
+        // too. Data now could be plain text injected into a link the host
+        // trusts as encrypted: end the link before acknowledging it. A PDU
+        // without payload carries nothing and goes on.
         if llid != Llid::Control.bits() && len != 0 && !self.encryption.phase.is_idle() {
             self.abort = Some(ERROR_MIC_FAILURE);
             return None;
@@ -1408,7 +1422,8 @@ impl Connection {
         }
         // A control PDU waits for processing after the event; data goes to
         // the host at once and needs room there, counted before the event.
-        // A PDU with the reserved LLID is never delivered and takes none.
+        // A PDU of the reserved LLID or without payload is never delivered
+        // and takes none.
         if len != 0 && llid != 0 {
             let room = if llid == Llid::Control.bits() { &mut self.room.control } else { &mut self.room.acl };
             if *room == 0 {
@@ -1549,8 +1564,9 @@ impl Connection {
             central_more = header & MD != 0;
             if self.seq.received {
                 // A control PDU can change what the next packets mean: it
-                // is handled before the central sends more.
-                open &= header & LLID_MASK != Llid::Control.bits();
+                // is handled before the central sends more. One without
+                // payload is dropped and changes nothing.
+                open &= header & LLID_MASK != Llid::Control.bits() || len == 0;
             } else if !decision.duplicate {
                 // No room for it: the central sends it again next event.
                 open = false;
@@ -2168,7 +2184,7 @@ impl Connection {
             },
             OP_CHANNEL_MAP_IND => {
                 if let Some([map0, map1, map2, map3, map4, instant0, instant1]) = field::<7>(params, 0) {
-                    let map = [map0, map1, map2, map3, map4];
+                    let map = used_channel_map([map0, map1, map2, map3, map4]);
                     let instant = u16::from_le_bytes([instant0, instant1]);
                     if !valid_channel_map(map) {
                         self.abort = Some(ERROR_INVALID_PARAMETERS);
@@ -2359,13 +2375,12 @@ impl Connection {
                 self.enqueue(Llid::Control, &[OP_UNKNOWN_RSP, OP_PHY_REQ]);
                 return;
             }
-            if field::<2>(params, 0)
-                .is_none_or(|[tx, rx]| tx.trailing_zeros() >= PHY_BITS || rx.trailing_zeros() >= PHY_BITS)
-            {
-                self.enqueue(Llid::Control, &[OP_REJECT_EXT_IND, OP_PHY_REQ, ERROR_UNSUPPORTED_VALUE]);
-                return;
-            }
-            // The central's procedure takes the place of ours.
+            // Answered with our preferences whatever PHYs the central names,
+            // also none this side has, or none at all: the central picks the
+            // PHYs from both and ends the procedure, if none is common with
+            // an update that changes nothing (Core, Vol 6, Part B, 5.1.10;
+            // Zephyr's `rp_pu_send_phy_rsp` in `ull_llcp_phy.c`). The
+            // central's procedure takes the place of ours.
             self.phy_request = Request::Requested(self.last_valid.after(PROCEDURE_TIMEOUT_US));
             self.phy_started_by = Side::Central;
             let [tx, rx] = self.preferred_phys;
@@ -2951,12 +2966,14 @@ impl Connection {
     fn prepare_room(&mut self, shared: &Shared) {
         self.exchange_budget_us = self.exchange_us();
         // A control PDU is taken only if its answer, one at most, will find
-        // room in the queue towards the air, less one entry kept for this
-        // side's own requests; otherwise it is not acknowledged and the
-        // central sends it again (Core, Vol 6, Part B, 4.5.9), where a full
-        // queue would end the link. Zephyr's remote procedures likewise wait
-        // for a TX buffer (`llcp_tx_alloc_peek` in `ull_llcp_remote.c`).
-        let answers = QUEUE_LEN.saturating_sub(self.queue.len()).saturating_sub(1);
+        // room in the queue towards the air, beside the answers of those
+        // already waiting and [`QUEUE_RESERVE`]; otherwise it is not
+        // acknowledged and the central sends it again (Core, Vol 6, Part B,
+        // 4.5.9), where a full queue would end the link. Zephyr's remote
+        // procedures likewise wait for a TX buffer (`llcp_tx_alloc_peek` in
+        // `ull_llcp_remote.c`).
+        let answers =
+            QUEUE_LEN.saturating_sub(self.queue.len()).saturating_sub(self.pending.len()).saturating_sub(QUEUE_RESERVE);
         let free = RX_SLOTS.saturating_sub(self.pending.len()).min(answers);
         // Data waits while the host has not got the link's start, so it
         // never learns of data before the link.
@@ -3754,8 +3771,8 @@ impl Connection {
         if (len != 0 && !ping) || header & MD != 0 {
             self.skipped = self.latency;
         }
-        // The reserved LLID: acknowledged in `Self::classify`, never
-        // delivered.
+        // A PDU without payload or of the reserved LLID: acknowledged in
+        // `Self::classify`, never delivered.
         if len == 0 || header & LLID_MASK == 0 {
             return;
         }
