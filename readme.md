@@ -72,7 +72,7 @@ async fn link_layer(mut radio: Radio<'static>, mut clock: Clock<'static>) -> ! {
 // in main, after embassy_nrf::init():
 let clock_ppi = clock::Ppi::new(p.PPI_CH0, p.PPI_CH1, p.PPI_CH20, p.PPI_CH21, p.PPI_CH26, p.PPI_CH27, p.PPI_GROUP1);
 let clock = Clock::new(p.TIMER0, p.RTC0, clock_ppi);
-let radio = Radio::new(p.RADIO, p.TIMER1, radio::Ppi::new(p.PPI_CH4, p.PPI_CH5, p.PPI_CH25), p.RNG);
+let radio = Radio::new(p.RADIO, p.TIMER1, radio::Ppi::new(p.PPI_CH4, p.PPI_CH5, p.PPI_GROUP4, p.PPI_CH25), p.RNG);
 // RNG interrupt -> nrf_ll::rng::on_interrupt(); the link layer's executor above everything else.
 LINK_LAYER.start(irq::EGU0_SWI0).spawn(link_layer(radio, clock).unwrap());
 
@@ -93,9 +93,9 @@ service whose value needs an encrypted link, Just Works pairing and a notificati
   disabled in the NVIC: the link layer sleeps on their events with `WFE` and polls the ECB.
 - The link layer owns `RADIO`, `TIMER0`, `TIMER1` (nRF52), `RTC0`, `RNG`, the CCM and the ECB, the programmable PPI
   channels 0, 1, 3, 4 and 5 (18 with `coded-phy`, 9 and 11 on the nRF51), the fixed channels 20, 21, 25, 26 and 27,
-  and the channel groups 0 and 1. It takes Embassy's tokens where they exist; `nrf_ll::PPI_CHANNELS` and
-  `nrf_ll::PPI_GROUPS` hold the masks for a const assert against the firmware's own channels. Use `time-driver-rtc1`
-  for Embassy's clock.
+  and the channel groups 0 and 1, and 4 on the nRF52 chips. It takes Embassy's tokens where they exist;
+  `nrf_ll::PPI_CHANNELS` and `nrf_ll::PPI_GROUPS` hold the masks for a const assert against the firmware's own channels
+  and groups. Use `time-driver-rtc1` for Embassy's clock.
 - Start the 32.768 kHz crystal through Embassy's `lfclk_source`, or run `clock::calibrate_rc` with the RC
   oscillator (the link layer then counts on 500 ppm). On the nRF51, set the crystals with `Clock::with_config` and keep
   Embassy's `hfclk_source` internal.
@@ -224,17 +224,24 @@ host side.
 - **The answer within 150 µs:** two transmit slots hold the PDU on the air and the next one, copied and, on an
   encrypted link, sealed before the event. The answer only decides, switches the slot and patches the header flags,
   which the MIC does not cover. An answer that comes too late resends the previous PDU with its previous flags, which
-  the central takes as a retransmission. On the nRF52 chips TIMER1 times the turnaround (the fast ramp-up does not work
-  with the radio's own interframe timing); the nRF51 uses the radio's shortcuts. The signal strength of the central's
-  packet is read before the answer, and left out of the averaged RSSI and the power control with a late answer, as
-  our own packet's access address may have measured it.
+  the central takes as a retransmission. On the nRF52 chips TIMER1 times the turnaround (the fast ramp-up does not
+  work with the radio's own interframe timing), as Zephyr's software switch does: PPI starts it at a packet's END and
+  its compare enables the radio, once for each turnaround the link layer arms, as group 4 holds that channel alone and
+  the compare disables it, so the END of the packet a turnaround started never enables the radio a second time. The
+  nRF51 uses the radio's shortcuts. The signal strength of the central's packet is read before the answer, and left
+  out of the averaged RSSI and the power control with a late answer, as our own packet's access address may have
+  measured it.
 - **Late starts are losses, not hangs.** Every radio start and turnaround armed on a timer compare is checked after it
   was armed. One that was armed after its time, because the CPU was held up, counts as a missed packet: the
   connection event is missed (anchor unchanged, window widening grows, supervision timeout runs on), the advertising
   channel is skipped, the scan response or `AUX_CONNECT_RSP` is not sent. An answer whose start passed, also one
   with different PHYs per direction that TIMER0 starts once the radio switched PHY, is not sent, and the central sends
-  its packet again; the power control does not take that loss for the path's. Every wait on the radio is bounded. The
-  link's counters report these starts (`Counters::late_starts`).
+  its packet again; the power control does not take that loss for the path's. Within a connection event the
+  turnaround after a packet is armed once the one before it enabled the radio; one armed only after its packet had
+  ended, by a CPU held up for about 130 µs, stops the radio at once, before the nRF51's shortcut to send ramps up a
+  second packet of ours, and ends the event: after our answer as without more data, before the central's next
+  packet as for a packet not heard, which the central sends again. Every wait on the radio is bounded. The link's
+  counters report these starts (`Counters::late_starts`).
 - **Peripheral latency** is used only while the link is quiet: not during the first second, not within 200 ms or 8
   events after a payload in either direction, and not while the host holds it off. After an event in which it heard
   nothing, the link layer listens at every event until it hears the central again, as Zephyr does.
@@ -283,6 +290,10 @@ a `Connection` 1248 and the link layer task's future 2120 on thumbv6m ([`src/chi
 - A radio start or turnaround armed after its time is a lost packet instead of a wait that never ends, in the
   connection, legacy and extended advertising and the scan response; an answer with different PHYs per direction
   whose start passed is not sent instead of ending the link with Hardware Failure (0x03).
+- On the nRF52 chips TIMER1 enables the radio once per turnaround: `radio::Ppi::new` takes PPI group 4, which holds
+  channel 5 alone and which its compare disables, so a CPU held up past the end of our answer, scan response or
+  `AUX_CONNECT_RSP` sends no second copy of it. A turnaround within a connection event armed after its packet ended
+  stops the radio at once, on the nRF51 before its shortcut sends our answer a second time.
 - The signal strength read with a late answer is left out of the averaged RSSI and the power control.
 - The supervision timer starts again at the instant of a connection update, with the new timeout, instead of
   counting that timeout from the last packet before the instant.

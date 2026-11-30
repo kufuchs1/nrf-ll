@@ -46,7 +46,7 @@ use crate::{
     maintenance,
     pdu::{ConnectInd, LLID_MASK, Llid, NESN, ParamCheck, SN, concat_into, field, valid_channel_map},
     power_control::{DEFAULT_LEVEL, LEVELS_DBM, PowerControl},
-    radio::{PacketBuffer, Phy, Radio, TURNAROUND_IN_ANSWER, Turnaround},
+    radio::{PacketBuffer, Phy, Radio, TURNAROUND_IN_ANSWER, Turn, Turnaround},
 };
 use core::{iter, mem};
 use embassy_futures::select::{Either, select};
@@ -805,13 +805,13 @@ struct Update {
 struct Answered {
     /// Whether the answer was in place only after the radio had started
     /// sending it.
-    late:     bool,
+    late:   bool,
     /// Whether the event goes on after the answer.
-    more:     bool,
-    /// Whether the turnaround after the answer was set before the answer
-    /// ended. On the nRF51 the answer sets it; on the nRF52 chips the
-    /// exchange does, once TIMER1 started the answer, and it is true here.
-    switched: bool,
+    more:   bool,
+    /// How the turnaround after the answer went. On the nRF51 the answer
+    /// sets it; on the nRF52 chips the exchange does, once TIMER1 started
+    /// the answer, and it is [`Turn::InTime`] here.
+    turned: Turn,
 }
 
 /// The receive window of an event: when the radio starts, and the latest
@@ -1893,7 +1893,7 @@ impl Connection {
                 self.stop_decryption();
                 return None;
             };
-            let Answered { late, more, switched: _ } = answered;
+            let Answered { late, more, turned: _ } = answered;
             if !self.start_answer(radio, clock, asymmetric, answered) {
                 return Some(anchor);
             }
@@ -1937,11 +1937,10 @@ impl Connection {
             // A reception the turnaround did not start, a packet that ended
             // before the turnaround to answer it was set, or one whose access
             // address or end `rearm_receive` cleared, is missed: the central
-            // sends it again at the next event.
-            if !radio.wait_switched()
-                || !radio.set_turnaround_before_end(Turnaround::Transmit)
-                || Self::rearm_erased(radio, clock, ours)
-            {
+            // sends it again at the next event. The first two have stopped
+            // the radio, before TIMER1's compare or the nRF51's ramp-up could
+            // answer.
+            if radio.turn(Turnaround::Transmit) != Turn::InTime || Self::rearm_erased(radio, clock, ours) {
                 self.count_late_start();
                 self.stop_listening(radio);
                 return Some(anchor);
@@ -3124,7 +3123,8 @@ impl Connection {
     /// again (Core, Vol 6, Part B, 4.5.6). Returns `None` if no answer may
     /// be sent, and otherwise whether the event goes on after the answer
     /// (see [`Self::decide`]), whether the answer came too late, and on the
-    /// nRF51 whether the turnaround after it came in time.
+    /// nRF51 how the turnaround after it went, which stops the radio unless
+    /// it came in time ([`Radio::turn`]).
     ///
     /// The radio latches the packet pointer when the answer starts, about
     /// 140 us after the END on the nRF51, and sends whatever it points at.
@@ -3192,16 +3192,15 @@ impl Connection {
         // SAFETY: the slots belong to this connection, and the exchange
         // disables the radio before it returns.
         unsafe { radio.set_buffer(buffer) }
-        let (sent, switched) = if TURNAROUND_IN_ANSWER {
+        let turned = if TURNAROUND_IN_ANSWER {
             // Before our answer ends, also a late one: the radio's own
             // turnaround follows that END (see `switch_tifs`). A DISABLED
             // that did not come started no answer; a turnaround set after
-            // our answer's DISABLED leaves the event to end.
-            let sent = radio.wait_switched();
-            let next = if decision.follow.more { Turnaround::Receive } else { Turnaround::None };
-            (sent, sent && radio.set_turnaround_before_end(next))
+            // our answer ended stops the radio at once, before the shortcut
+            // that sent our answer ramps up a second one, and the event ends.
+            radio.turn(if decision.follow.more { Turnaround::Receive } else { Turnaround::None })
         } else {
-            (true, true)
+            Turn::InTime
         };
         let late = radio.tx_started();
         let answer_us = clock.now().since(clock.end_time());
@@ -3212,10 +3211,7 @@ impl Connection {
             crypto::stop();
         }
         self.after_answer(decision, rx, (rssi, late, answer_us), shared);
-        if !sent {
-            self.unsent_answer();
-        }
-        Some(Answered { late, more: decision.follow.more, switched })
+        Some(Answered { late, more: decision.follow.more, turned })
     }
 
     /// Runs connection events until the connection ends, exchanging data and
@@ -3516,10 +3512,13 @@ impl Connection {
     /// come, does not go out: the central misses it, sends its packet again,
     /// and the link goes on, as after an answer lost on the air. An answer
     /// that ended before the turnaround after it was set leaves the radio
-    /// without a turnaround to the central's next packet, which is missed,
-    /// and the turnaround set before, to send, may have started a second
-    /// answer, which disabling the radio stops. Either way the event ends,
-    /// as Zephyr's ends once its radio ISR missed a packet.
+    /// without a turnaround to the central's next packet, which is missed;
+    /// [`Radio::turn`] stopped the radio then, before the turnaround set
+    /// before could send a second answer: on the nRF52 chips TIMER1's PPI
+    /// channel enables the radio once per arming in any case, while on the
+    /// nRF51 the shortcut to send is still set when our answer's END disables
+    /// the radio. Either way the event ends, as Zephyr's ends once its radio
+    /// ISR missed a packet.
     fn start_answer(
         &mut self,
         radio: &mut Radio<'_>,
@@ -3527,37 +3526,39 @@ impl Connection {
         asymmetric: bool,
         answered: Answered,
     ) -> bool {
-        let mut switched = answered.switched;
-        let started = if asymmetric {
-            Self::start_other_phy(radio, clock, (self.tx_phy, self.phy))
+        let turned = if asymmetric {
+            if Self::start_other_phy(radio, clock, (self.tx_phy, self.phy)) {
+                answered.turned
+            } else {
+                Turn::NotStarted
+            }
         } else if TURNAROUND_IN_ANSWER {
             // The nRF51's shortcut started it, and the answer set the next
             // turnaround already.
-            true
+            answered.turned
         } else {
             // The switch started the answer; the next turnaround follows its
             // end.
-            let started = radio.wait_switched();
-            let next = if answered.more { Turnaround::Receive } else { Turnaround::None };
-            switched = started && radio.set_turnaround_before_end(next);
-            started
+            radio.turn(if answered.more { Turnaround::Receive } else { Turnaround::None })
         };
-        if !started {
-            self.count_late_start();
-            self.unsent_answer();
-            clock.cancel_start();
-            radio.disable();
-            crypto::disarm();
-            self.stop_decryption();
-            return false;
+        match turned {
+            Turn::InTime => true,
+            Turn::Late => {
+                self.count_late_start();
+                radio.disable();
+                crypto::disarm();
+                false
+            },
+            Turn::NotStarted => {
+                self.count_late_start();
+                self.unsent_answer();
+                clock.cancel_start();
+                radio.disable();
+                crypto::disarm();
+                self.stop_decryption();
+                false
+            },
         }
-        if !switched {
-            self.count_late_start();
-            radio.disable();
-            crypto::disarm();
-            return false;
-        }
-        true
     }
 
     /// Lets the access address start the decryption [`Self::arm_decryption`]

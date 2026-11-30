@@ -95,7 +95,8 @@ async fn main(spawner: Spawner) {
         p.RTC0,
         ClockPpi::new(p.PPI_CH0, p.PPI_CH1, p.PPI_CH20, p.PPI_CH21, p.PPI_CH26, p.PPI_CH27, p.PPI_GROUP1),
     );
-    let radio = Radio::new(p.RADIO, p.TIMER1, RadioPpi::new(p.PPI_CH4, p.PPI_CH5, p.PPI_CH25), p.RNG);
+    let radio =
+        Radio::new(p.RADIO, p.TIMER1, RadioPpi::new(p.PPI_CH4, p.PPI_CH5, p.PPI_GROUP4, p.PPI_CH25), p.RNG);
 
     irq::RNG.set_priority(Priority::P3);
     // SAFETY: the handler above only wakes the generator's waiter.

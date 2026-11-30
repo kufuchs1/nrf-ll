@@ -1,10 +1,10 @@
 //! The turnaround on the nRF52 chips: TIMER1, which PPI starts at the packet
 //! END, enables the radio one interframe space after the packet through its
-//! compare, as Zephyr's software switch does. The radio's own interframe
-//! timing works only with the slow ramp-up.
+//! compare, as Zephyr's software switch does, once per arming. The radio's
+//! own interframe timing works only with the slow ramp-up.
 
 use super::{REGS, Radio, Turnaround};
-use crate::sleep;
+use crate::{chip, sleep};
 use core::sync::atomic::{Ordering, compiler_fence};
 use embassy_nrf::pac::{
     PPI,
@@ -17,6 +17,18 @@ use embassy_nrf::pac::{
 pub const PPI_SWITCH_START: usize = 4;
 /// Programmable PPI channel: TIMER1 COMPARE0 to RADIO TXEN or RXEN.
 pub const PPI_SWITCH_ENABLE: usize = 5;
+/// PPI channel group of [`PPI_SWITCH_ENABLE`] alone, which the channel's
+/// first event disables through its FORK, so that each arming enables the
+/// radio once. The END of the packet a turnaround started restarts TIMER1
+/// through [`PPI_SWITCH_START`], and without the group its compare would
+/// enable the radio again one turnaround later, sending a second packet
+/// from the buffer the radio points at, whenever the CPU had not armed the
+/// next turnaround by then: a second answer, scan response or
+/// `AUX_CONNECT_RSP`. Zephyr's software switch disables its PPI group from
+/// the timer's compare in the same way
+/// (`HAL_SW_SWITCH_GROUP_TASK_DISABLE_PPI` in `radio_nrf5_ppi.h`). Groups 0
+/// and 1 are the clock's.
+pub const PPI_GROUP_SWITCH: usize = 4;
 /// Whether the answer within the interframe space sets the next turnaround:
 /// no, TIMER1 starts the answer, and the exchange sets the next turnaround
 /// once it did, while our answer goes out.
@@ -56,6 +68,8 @@ pub fn arm(radio: &Radio<'_>, turnaround: Turnaround) {
     SWITCH.cc(0).write_value(offset.saturating_mul(SWITCH_TICKS_PER_US));
     PPI.ch(PPI_SWITCH_ENABLE).tep().write_value(task.addr().strict_cast());
     compiler_fence(Ordering::SeqCst);
+    // Enabling `PPI_SWITCH_ENABLE` arms it for one compare, whose FORK then
+    // disables its group ([`PPI_GROUP_SWITCH`]).
     PPI.chenset().write(|w| {
         w.set_ch(PPI_SWITCH_START, true);
         w.set_ch(PPI_SWITCH_ENABLE, true);
@@ -90,6 +104,7 @@ pub fn init() {
     start.eep().write_value(REGS.events_end().as_ptr().addr().strict_cast());
     start.tep().write_value(SWITCH.tasks_start().as_ptr().addr().strict_cast());
     PPI.ch(PPI_SWITCH_ENABLE).eep().write_value(SWITCH.events_compare(0).as_ptr().addr().strict_cast());
+    chip::self_disabling(PPI_SWITCH_ENABLE, PPI_GROUP_SWITCH);
 }
 
 /// Sleeps until the turnaround enabled the radio again, and clears the

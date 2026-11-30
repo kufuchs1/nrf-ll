@@ -919,8 +919,9 @@ fn listen(
     let late = radio.tx_started();
     listens.rssi_heard = radio.rssi();
     // Whether the turnaround that sends the answer was cleared before the
-    // answer ended, here on the nRF51, below on the nRF52 chips: if not, it
-    // may send the answer a second time.
+    // answer ended, here on the nRF51, below on the nRF52 chips: if not, on
+    // the nRF51 it sends the answer a second time. On the nRF52 chips TIMER1
+    // enables the radio once per arming, and nothing follows the answer.
     let cleared_in_answer = if radio::TURNAROUND_IN_ANSWER {
         // The nRF51's DISABLED to TXEN shortcut started the answer a few
         // microseconds after the request's END. Disarmed now, it cannot
@@ -969,8 +970,8 @@ fn listen(
         // been cleared by `wait_switched`, before.
         radio.wait_stopped();
     } else {
-        // The answer went out whole, and a second one may have started:
-        // stopped, it fails its CRC.
+        // The answer went out whole, and on the nRF51 a second one may have
+        // started: stopped, it fails its CRC.
         radio.disable();
     }
     request.map(|accepted| (accepted, end))
@@ -1010,9 +1011,11 @@ fn listen_coded(
     // SAFETY: `buffer` is borrowed for this event; every path out waits
     // until the radio is disabled.
     unsafe { radio.set_buffer(buffer) }
-    // A turnaround cleared only after a request ended may have started a
-    // second reception, which would take the answer's buffer: the listen is
-    // given up, as one that did not start.
+    // A turnaround cleared only after a request ended comes after that
+    // request, whose events the listen below would clear: the listen is
+    // given up, as one that did not start. TIMER1 enables the radio once per
+    // arming, so the request's END starts no second reception, which would
+    // take the answer's buffer.
     if !radio.wait_switched() || !radio.set_turnaround_before_end(Turnaround::None) {
         count(&LATE_STARTS);
         radio.disable();

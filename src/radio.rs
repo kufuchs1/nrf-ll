@@ -8,7 +8,7 @@ mod switch;
 #[cfg(feature = "_nrf52")]
 #[path = "radio/switch_timer.rs"]
 mod switch;
-/// The tests of the PHYs.
+/// The tests of the PHYs and of the turnarounds.
 #[cfg(test)]
 #[path = "radio/tests.rs"]
 mod tests;
@@ -32,12 +32,13 @@ use embassy_nrf::{
 use embassy_nrf::{pac::PPI, peripherals::PPI_CH18};
 #[cfg(feature = "_nrf52")]
 use embassy_nrf::{
-    peripherals::{PPI_CH4, PPI_CH5, PPI_CH25, TIMER1},
-    ppi::Channel as _,
+    peripherals::{PPI_CH4, PPI_CH5, PPI_CH25, PPI_GROUP4, TIMER1},
+    ppi::{Channel as _, Group as _},
 };
-/// The PPI channels of the turnaround, for [`crate::PPI_CHANNELS`].
+/// The PPI channels and the channel group of the turnaround, for
+/// [`crate::PPI_CHANNELS`] and [`crate::PPI_GROUPS`].
 #[cfg(feature = "_nrf52")]
-pub(crate) use switch::{PPI_SWITCH_ENABLE, PPI_SWITCH_START};
+pub(crate) use switch::{PPI_GROUP_SWITCH, PPI_SWITCH_ENABLE, PPI_SWITCH_START};
 
 /// Time on air of the part of an LE Coded packet always sent with S=8.
 ///
@@ -365,14 +366,16 @@ pub enum Turnaround {
     Transmit,
 }
 
-/// The PPI channels of a [`Radio`] on the nRF52832 and the nRF52833, which
-/// it owns for its lifetime.
+/// The PPI channels and the channel group of a [`Radio`] on the nRF52832
+/// and the nRF52833, which it owns for its lifetime.
 ///
-/// They are the programmable channels 4 and 5 of the turnaround, and the
-/// fixed channel 25, from the access address to the CCM's decryption; with
-/// the feature `coded-phy` also the programmable channel 18, from the
-/// radio's RATEBOOST to the CCM's RATEOVERRIDE.
-/// [`crate::PPI_CHANNELS`] holds every channel of the link layer.
+/// They are the programmable channels 4 and 5 of the turnaround with group
+/// 4, which disables channel 5 after its first event, so that each
+/// turnaround enables the radio once, and the fixed channel 25, from the
+/// access address to the CCM's decryption; with the feature `coded-phy`
+/// also the programmable channel 18, from the radio's RATEBOOST to the
+/// CCM's RATEOVERRIDE. [`crate::PPI_CHANNELS`] holds every channel of the
+/// link layer, and [`crate::PPI_GROUPS`] every group.
 #[cfg(feature = "_nrf52")]
 pub struct Ppi<'peripherals> {
     /// Fixed channel 25: RADIO ADDRESS to CCM CRYPT.
@@ -382,19 +385,22 @@ pub struct Ppi<'peripherals> {
     _rate:          Peri<'peripherals, PPI_CH18>,
     /// Channel 5: TIMER1 COMPARE0 to RADIO TXEN or RXEN.
     _switch_enable: Peri<'peripherals, PPI_CH5>,
+    /// Group 4, which holds channel 5 alone.
+    _switch_group:  Peri<'peripherals, PPI_GROUP4>,
     /// Channel 4: RADIO END to TIMER1 START.
     _switch_start:  Peri<'peripherals, PPI_CH4>,
 }
 
 #[cfg(feature = "_nrf52")]
 impl<'peripherals> Ppi<'peripherals> {
-    /// Takes the channels 4, 5 and 25, and with the feature `coded-phy`
-    /// channel 18.
+    /// Takes the channels 4, 5 and 25, group 4, and with the feature
+    /// `coded-phy` channel 18.
     #[inline]
     #[must_use = "the channels are only claimed while the radio holds them"]
     pub fn new(
         switch_start: Peri<'peripherals, PPI_CH4>,
         switch_enable: Peri<'peripherals, PPI_CH5>,
+        switch_group: Peri<'peripherals, PPI_GROUP4>,
         crypt: Peri<'peripherals, PPI_CH25>,
         #[cfg(feature = "coded-phy")] rate: Peri<'peripherals, PPI_CH18>,
     ) -> Self {
@@ -403,6 +409,7 @@ impl<'peripherals> Ppi<'peripherals> {
             [PPI_SWITCH_START, PPI_SWITCH_ENABLE, crypto::PPI_CRYPT],
             "a PPI channel of the radio is not its token"
         );
+        debug_assert_eq!(switch_group.number(), PPI_GROUP_SWITCH, "the radio's PPI group is not its token");
         #[cfg(feature = "coded-phy")]
         debug_assert_eq!(rate.number(), crypto::PPI_RATE, "the rate channel of the radio is not its token");
         Self {
@@ -410,6 +417,7 @@ impl<'peripherals> Ppi<'peripherals> {
             #[cfg(feature = "coded-phy")]
             _rate: rate,
             _switch_enable: switch_enable,
+            _switch_group: switch_group,
             _switch_start: switch_start,
         }
     }
@@ -889,6 +897,14 @@ impl<'peripherals> Radio<'peripherals> {
     #[inline]
     pub fn transmit(&mut self) { REGS.tasks_txen().write_value(1); }
 
+    /// Sleeps until the turnaround armed before the last packet END enabled
+    /// the radio, and arms `turnaround` after the packet it started, as
+    /// [`turn`] has it: a turnaround that did not come, or one armed only
+    /// once its packet had ended, stops the radio.
+    #[inline]
+    #[must_use = "a turnaround that is not in time leaves the radio stopped"]
+    pub(crate) fn turn(&mut self, turnaround: Turnaround) -> Turn { turn(self, turnaround) }
+
     /// Whether a transmission ramped up since [`Self::clear_ready`]: its
     /// READY event, which starts it through the shortcut and so latches the
     /// packet pointer, or the radio sending already. Read after setting the
@@ -977,6 +993,88 @@ impl<'peripherals> Radio<'peripherals> {
         }
         true
     }
+}
+
+/// The radio's part in the turnarounds of a connection event: [`Radio`]'s,
+/// and the stand-ins of the host tests.
+pub(crate) trait Switching {
+    /// Arms what the radio does after the packet under way
+    /// ([`Radio::set_turnaround`]).
+    fn arm_turnaround(&mut self, turnaround: Turnaround);
+    /// Whether the turnaround just armed came before the packet under way
+    /// ended ([`Radio::set_turnaround_before_end`]).
+    fn armed_in_time(&self) -> bool;
+    /// Sleeps until the turnaround armed before the last packet END enabled
+    /// the radio, at most about twice the interframe space, and returns
+    /// whether it did ([`Radio::wait_switched`]).
+    fn await_switch(&mut self) -> bool;
+    /// Stops the radio ([`Radio::disable`]).
+    fn stop(&mut self);
+}
+
+impl Switching for Radio<'_> {
+    #[inline]
+    fn arm_turnaround(&mut self, turnaround: Turnaround) { self.set_turnaround(turnaround); }
+
+    #[inline]
+    fn armed_in_time(&self) -> bool { switch::armed_in_time() }
+
+    #[inline]
+    fn await_switch(&mut self) -> bool { self.wait_switched() }
+
+    #[inline]
+    fn stop(&mut self) { self.disable(); }
+}
+
+/// How a turnaround armed within a connection event went ([`turn`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Turn {
+    /// Armed before the packet under way ended: it acts at that packet's
+    /// END.
+    InTime,
+    /// Armed only once the packet under way had ended: the radio is
+    /// stopped.
+    Late,
+    /// The turnaround before did not enable the radio, so no packet was
+    /// under way: the radio is stopped.
+    NotStarted,
+}
+
+/// Sleeps until the turnaround armed before the last packet END enabled
+/// `radio`, and arms `turnaround` after the packet that started: our answer
+/// and what follows it, or the reception after our answer and our answer to
+/// it. Returns whether it came in time.
+///
+/// A turnaround that did not come leaves no packet under way, and one armed
+/// only once its packet had ended, by a CPU held up past that END, never
+/// acts: on the nRF52 chips that END started TIMER1 for the turnaround
+/// before, which the arming stopped, and on the nRF51 the END disabled the
+/// radio while the shortcut of the turnaround before was still set, which
+/// ramps up a second packet, to send from the buffer the radio points at,
+/// also where no turnaround was to follow. Either way the radio is stopped
+/// at once, before that ramp-up ends: the caller handles the packet the
+/// turnaround was for as missed, and the event ends. An END that comes just
+/// after the arming started TIMER1 or the shortcut's ramp-up all the same:
+/// the stop disarms it before TIMER1's compare, or cuts the ramp-up short,
+/// as nothing preempts the link layer between the check and the stop.
+/// Zephyr's software switch has the same constraint: its radio ISR sets
+/// the switch before the packet ends (`radio_switch_complete_and_*` in
+/// `radio.c`).
+#[inline]
+pub(crate) fn turn<Switch>(radio: &mut Switch, turnaround: Turnaround) -> Turn
+where
+    Switch: Switching,
+{
+    if !radio.await_switch() {
+        radio.stop();
+        return Turn::NotStarted;
+    }
+    radio.arm_turnaround(turnaround);
+    if !radio.armed_in_time() {
+        radio.stop();
+        return Turn::Late;
+    }
+    Turn::InTime
 }
 
 /// Radio frequency offset from 2400 MHz of a BLE channel index.

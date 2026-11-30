@@ -269,8 +269,9 @@ fn on_channel(
         }
         if answer {
             // A scan response that did not start is not sent; one that ended
-            // before its turnaround was cleared may be followed by a second,
-            // which disabling the radio stops.
+            // before its turnaround was cleared is followed on the nRF51 by a
+            // second, which disabling the radio stops (on the nRF52 chips
+            // TIMER1 enables the radio once per arming, and nothing follows).
             if !radio.wait_switched() || !radio.set_turnaround_before_end(Turnaround::None) {
                 turnaround_missed(radio);
                 return None;
