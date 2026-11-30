@@ -2278,11 +2278,10 @@ impl Connection {
         // While encryption starts or pauses, the central may only take the
         // procedure on or end the link (`Phase::control_rule`), or refuse a
         // procedure of ours that crossed its request
-        // (`Encryption::takes_refusal`, [`Self::refuses_ours`]). Any other
-        // PDU is unexpected there, and the link ends with MIC Failure
-        // (`Phase::refusal`).
+        // ([`Self::refuses_ours`]). Any other PDU is unexpected there, and
+        // the link ends with MIC Failure (`Phase::refusal`).
         let (rule, can_answer) = self.encryption.phase.control_rule(code);
-        let allowed = rule || (self.encryption.takes_refusal(encrypted) && self.refuses_ours(code, params));
+        let allowed = rule || self.refuses_ours(code, params);
         if !allowed {
             self.abort = Some(self.encryption.phase.refusal());
             return;
@@ -3272,15 +3271,16 @@ impl Connection {
     /// indication. The central's own PHY procedure, whose `LL_PHY_REQ` takes
     /// the place of ours, is not ours: an unknown response naming
     /// `LL_PHY_REQ` refuses nothing then, while a rejection of our request
-    /// that crossed it still ends ours for the host. While the central starts
+    /// that crossed it, the host's or the link layer's own, is still taken
+    /// and ends ours for the host. While the central starts
     /// or pauses encryption, it may answer a request of ours that crossed
     /// its own: after our `LL_ENC_RSP` with an unknown response (Core, Vol 6,
     /// Part B, 5.1.3.1, which names no rejection), and Zephyr's `ull_cp_rx`
     /// hands any rejection to the local procedure then as well
-    /// (`pdu_is_unknown`, `pdu_is_any_reject`), as nrf-ble does; when the
-    /// encryption state takes them, it says
-    /// ([`Encryption::takes_refusal`]). Nothing answers them, so no PDU goes
-    /// in front of the encryption procedure's.
+    /// (`pdu_is_unknown`, `pdu_is_any_reject`), in every phase of the
+    /// encryption procedure, plain or encrypted: a central that answers our
+    /// request after its `LL_PAUSE_ENC_RSP` answers it plain. Nothing
+    /// answers them, so no PDU goes in front of the encryption procedure's.
     const fn refuses_ours(&self, code: u8, params: &[u8]) -> bool {
         let (opcode, unknown) = match (code, params) {
             (OP_UNKNOWN_RSP, &[opcode]) => (opcode, true),
@@ -3292,7 +3292,7 @@ impl Connection {
             OP_PERIPHERAL_FEATURE_REQ => matches!(self.features_request, Request::Requested(_)),
             OP_PHY_REQ => {
                 matches!(self.phy_request, Request::Requested(_))
-                    && (matches!(self.phy_started_by, Side::Peripheral) || (!unknown && self.host_phy.is_some()))
+                    && (matches!(self.phy_started_by, Side::Peripheral) || !unknown)
             },
             OP_LENGTH_REQ => matches!(self.length_request, Request::Requested(_)),
             OP_CONNECTION_PARAM_REQ => self.param_request.is_some(),

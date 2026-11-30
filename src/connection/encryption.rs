@@ -85,10 +85,10 @@ impl Phase {
     /// refresh, also while the host looks up the key. Any other answer would
     /// be queued in front of the next step, and the link ends with
     /// [`Self::refusal`]. The connection takes a few more PDUs, which the
-    /// opcode alone does not tell apart: where [`Encryption::takes_refusal`]
-    /// lets it, an `LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND` or `LL_REJECT_IND`
-    /// that refuses a procedure of ours still waiting for its answer, and
-    /// ends it (`Connection::refuses_ours`).
+    /// opcode alone does not tell apart: an `LL_UNKNOWN_RSP`,
+    /// `LL_REJECT_EXT_IND` or `LL_REJECT_IND` that refuses a procedure of
+    /// ours still waiting for its answer, plain or encrypted, and ends it
+    /// (`Connection::refuses_ours`).
     pub(super) const fn control_rule(self, code: u8) -> (bool, bool) {
         match self {
             Self::AwaitingEntropy(_) | Self::AwaitingKey(..) => (code == OP_TERMINATE_IND, false),
@@ -207,29 +207,6 @@ impl Encryption {
         self.iv[..4].copy_from_slice(&central_iv);
         self.phase = Phase::AwaitingEntropy(KeyLookup { ediv, rand });
         true
-    }
-
-    /// Whether a refusal of the central, `encrypted` or not, may end a
-    /// procedure of ours in this phase although the encryption procedure
-    /// does not expect it: an `LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND` or
-    /// `LL_REJECT_IND` answering a request of ours that crossed the central's
-    /// `LL_ENC_REQ` or `LL_PAUSE_ENC_REQ`. After our `LL_ENC_RSP` the
-    /// Peripheral can receive such an unknown response and should not
-    /// disconnect (Core, Vol 6, Part B, 5.1.3.1), and Zephyr's `ull_cp_rx`
-    /// hands any of them to the local procedure in every phase of the remote
-    /// encryption procedure (`pdu_is_unknown`, `pdu_is_any_reject`), so it is
-    /// taken from the central's request on, while encryption starts or
-    /// pauses. On a link that was encrypted before, only an encrypted one: a
-    /// pause and a key refresh run plain from our `LL_PAUSE_ENC_RSP` until
-    /// our `LL_START_ENC_REQ`, and a plain, unauthenticated PDU must not end
-    /// what was asked under encryption, such as the data length or the PHY
-    /// of the whole link, or mark the central as lacking it. Zephyr takes it
-    /// plain as well. The first start of a link that never was encrypted
-    /// takes plain ones too.
-    pub(super) const fn takes_refusal(&self, encrypted: bool) -> bool {
-        let first = matches!(self.procedure, Procedure::First)
-            && matches!(self.phase, Phase::AwaitingEntropy(_) | Phase::AwaitingKey(..) | Phase::Starting);
-        !self.phase.is_idle() && (encrypted || first)
     }
 
     /// Forgets the keys, the IVs and the session key diversifier of the

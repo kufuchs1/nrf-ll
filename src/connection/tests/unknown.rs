@@ -1,10 +1,9 @@
 //! The central's `LL_UNKNOWN_RSP` to a procedure of ours: it completes that
-//! procedure with Unsupported Remote Feature (0x1A) on an idle link and while
-//! encryption starts or pauses, as Zephyr's `ull_cp_rx` hands it to the local
-//! procedure, and the central is not asked for the procedure again on the
-//! link. One that names nothing of ours that runs ends the link while
-//! encryption starts or pauses, as any other PDU not allowed there, and so
-//! does a plain one on a link that was encrypted before.
+//! procedure with Unsupported Remote Feature (0x1A) in every encryption
+//! phase, as Zephyr's `ull_cp_rx` hands it to the local procedure, and the
+//! central is not asked for the procedure again on the link. One that names
+//! nothing of ours that runs ends the link while encryption starts or
+//! pauses, as any other PDU not allowed there.
 
 use super::{super::*, connection, encrypted, queued};
 use crate::link::{self, Epoch, Link, ParamRange};
@@ -29,89 +28,65 @@ const fn phases() -> [Phase; 9] {
     ]
 }
 
-/// Whether the central's packets come plain in `phase` on a link that was
-/// encrypted before: a refusal there is not authenticated and ends the link
-/// as any other PDU the pause does not expect.
-const fn plain_after_encryption(phase: Phase) -> bool { matches!(phase, Phase::AwaitingPauseResponse | Phase::Paused) }
-
 /// A connection in `phase` whose procedure of ours, named by its request's
 /// opcode `opcode` and started by `start`, runs and the central now answers
-/// as unknown, as `phase` receives it. Returns the connection after the
-/// answer, which nothing may answer in turn and which leaves the encryption
-/// procedure as it was. Where the answer comes plain on a link that was
-/// encrypted before, it ends the link and leaves our procedure running, and
-/// `None` is returned.
-fn answered_as_unknown(phase: Phase, opcode: u8, start: fn(&mut Connection)) -> Option<Connection> {
+/// as unknown. Returns the connection after the answer, which nothing may
+/// answer in turn and which leaves the encryption procedure as it was.
+fn answered_as_unknown(phase: Phase, opcode: u8, start: fn(&mut Connection)) -> Connection {
     let mut link = connection();
     link.encryption.phase = phase;
     start(&mut link);
     link.handle_control(&[OP_UNKNOWN_RSP, opcode], phase.rx_on());
     assert!(link.queue.is_empty(), "{opcode:#04x}: nothing answers it");
     assert!(link.encryption.phase == phase, "{opcode:#04x}: the encryption procedure goes on");
-    if plain_after_encryption(phase) {
-        assert_eq!(link.abort, Some(ERROR_MIC_FAILURE), "{opcode:#04x}");
-        assert!(link.refuses_ours(OP_UNKNOWN_RSP, &[opcode]), "{opcode:#04x}: ours still runs");
-        assert_eq!(link.central_lacks, 0);
-        return None;
-    }
-    Some(link)
+    link
 }
 
 /// Each kind of procedure of ours ends with 0x1A where it reports, in every
-/// phase that takes the answer, idle or while encryption starts or pauses,
-/// and is marked so that it is not asked again.
+/// phase, idle or while encryption starts or pauses, and is marked so that
+/// it is not asked again.
 #[test]
 fn an_unknown_response_ends_our_procedure_with_unsupported_remote_feature_in_every_phase() {
     for phase in phases() {
-        if let Some(phy) = answered_as_unknown(phase, OP_PHY_REQ, |link| {
+        let phy = answered_as_unknown(phase, OP_PHY_REQ, |link| {
             link.phy_request = Request::Requested(DEADLINE);
             link.host_phy = Some([1, 1]);
-        }) {
-            assert_eq!(phy.abort, None);
-            assert!(phy.phy_request == Request::Done);
-            assert_eq!(phy.phy_status, Some(ERROR_UNSUPPORTED_FEATURE));
-            assert_eq!(phy.central_lacks, LACKS_PHY_UPDATE);
-        }
+        });
+        assert_eq!(phy.abort, None);
+        assert!(phy.phy_request == Request::Done);
+        assert_eq!(phy.phy_status, Some(ERROR_UNSUPPORTED_FEATURE));
+        assert_eq!(phy.central_lacks, LACKS_PHY_UPDATE);
 
-        if let Some(features) = answered_as_unknown(phase, OP_PERIPHERAL_FEATURE_REQ, |link| {
+        let features = answered_as_unknown(phase, OP_PERIPHERAL_FEATURE_REQ, |link| {
             link.features_request = Request::Requested(DEADLINE);
             link.host_queries = QUERY_FEATURES;
-        }) {
-            assert_eq!(features.abort, None);
-            assert!(features.features_request == Request::Done);
-            assert_eq!(features.feature_error, Some(ERROR_UNSUPPORTED_FEATURE));
-            assert_eq!(features.central_lacks, LACKS_FEATURE_EXCHANGE);
-        }
+        });
+        assert_eq!(features.abort, None);
+        assert!(features.features_request == Request::Done);
+        assert_eq!(features.feature_error, Some(ERROR_UNSUPPORTED_FEATURE));
+        assert_eq!(features.central_lacks, LACKS_FEATURE_EXCHANGE);
 
-        if let Some(params) =
-            answered_as_unknown(phase, OP_CONNECTION_PARAM_REQ, |link| link.param_request = Some(DEADLINE))
-        {
-            assert_eq!(params.abort, None);
-            assert_eq!((params.param_request, params.param_status), (None, Some(ERROR_UNSUPPORTED_FEATURE)));
-            assert_eq!(params.central_lacks, LACKS_PARAM_REQUESTS);
-        }
+        let params = answered_as_unknown(phase, OP_CONNECTION_PARAM_REQ, |link| link.param_request = Some(DEADLINE));
+        assert_eq!(params.abort, None);
+        assert_eq!((params.param_request, params.param_status), (None, Some(ERROR_UNSUPPORTED_FEATURE)));
+        assert_eq!(params.central_lacks, LACKS_PARAM_REQUESTS);
 
-        if let Some(length) =
-            answered_as_unknown(phase, OP_LENGTH_REQ, |link| link.length_request = Request::Requested(DEADLINE))
-        {
-            assert_eq!(length.abort, None);
-            assert!(length.length_request == Request::Done);
-            assert!(length.length.unsupported);
-        }
+        let length =
+            answered_as_unknown(phase, OP_LENGTH_REQ, |link| link.length_request = Request::Requested(DEADLINE));
+        assert_eq!(length.abort, None);
+        assert!(length.length_request == Request::Done);
+        assert!(length.length.unsupported);
 
         // LE Ping ends, and is asked again when it is due.
-        if let Some(ping) = answered_as_unknown(phase, OP_PING_REQ, |link| link.ping_request = Some(DEADLINE)) {
-            assert_eq!(ping.abort, None);
-            assert!(ping.ping_request.is_none());
-            assert_eq!(ping.central_lacks, 0);
-        }
+        let ping = answered_as_unknown(phase, OP_PING_REQ, |link| link.ping_request = Some(DEADLINE));
+        assert_eq!(ping.abort, None);
+        assert!(ping.ping_request.is_none());
+        assert_eq!(ping.central_lacks, 0);
 
         // Every link layer has the version exchange.
-        if let Some(version) =
-            answered_as_unknown(phase, OP_VERSION_IND, |link| link.version_request = Request::Requested(DEADLINE))
-        {
-            assert_eq!(version.abort, Some(ERROR_PDU_NOT_ALLOWED));
-        }
+        let version =
+            answered_as_unknown(phase, OP_VERSION_IND, |link| link.version_request = Request::Requested(DEADLINE));
+        assert_eq!(version.abort, Some(ERROR_PDU_NOT_ALLOWED));
     }
 }
 

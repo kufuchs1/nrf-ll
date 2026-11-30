@@ -247,11 +247,10 @@ The link layer's security does not depend on the host, and the transport keeps i
   length, connection parameters, ping): an `LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND` or `LL_REJECT_IND` the central sends
   for a request of ours that crossed its own. The specification names only the unknown response, after our
   `LL_ENC_RSP` (5.1.3.1); the rejections are taken as Zephyr's `ull_cp_rx` takes any of them in every phase
-  (`pdu_is_any_reject`), and as nrf-ble does. It ends that procedure as at any other time, nothing answers it, and
-  the encryption procedure goes on; one that names nothing of ours that runs still ends the link. On a link that was
-  encrypted before, while encryption pauses and during a key refresh, it counts only when it arrives encrypted, so an
-  unauthenticated packet cannot switch off LE 2M, the data length or the parameter request for the rest of the link;
-  Zephyr takes it plain as well. A host without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing,
+  (`pdu_is_any_reject`). It ends that procedure as at any other time, nothing answers it, and the encryption procedure
+  goes on; one that names nothing of ours that runs still ends the link. It is taken plain as well, while encryption
+  pauses and during a key refresh, as in Zephyr: a central that answers our request after its `LL_PAUSE_ENC_RSP`
+  answers it plain, and the pause, `LL_ENC_REQ` and `LL_TERMINATE_IND` there are no more authenticated. A host without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing,
   0x06), and the link goes on unencrypted with no Encryption Change for the host, which gave the answer itself (as
   Zephyr; Core, Vol 6, Part D, 6.7); after a pause the link layer ends the link with `LL_TERMINATE_IND` and 0x06
   instead (5.1.3.1), which the host learns from Disconnection Complete with that reason once the central acknowledges
