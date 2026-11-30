@@ -395,6 +395,7 @@ Each is off by default but `nrf52832` and `hci`:
 | `event-timing` | `Link::next_connection_event`: when the link layer listens next, for input timed to the events. |
 | `embassy-crypto` | The hardware RNG as embassy-crypto's random number driver. Turns on `hci`. |
 | `defmt` | Logs, and `defmt::Format` for the public types. |
+| `testing` | Constructors for a host's own tests, hidden from the docs: `Epoch::for_test`, `AclIn::for_test`, `Info::for_test` and `IdentityAddress::valid`. For `[dev-dependencies]` only. |
 
 ## The chips
 

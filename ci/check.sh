@@ -54,6 +54,10 @@ for set in $SETS52; do
         run cargo clippy --workspace --lib --target thumbv7em-none-eabihf --no-default-features --features "nrf52832$hci,$set,defmt"
     done
 done
+# The constructors for a host's tests.
+run cargo clippy --workspace --all-targets --no-default-features --features nrf52832,testing
+run cargo clippy --workspace --lib --target thumbv7em-none-eabihf --no-default-features --features nrf52833,coded-phy,testing
+run cargo clippy --workspace --lib --target thumbv6m-none-eabi --no-default-features --features nrf51,testing
 if cargo check --features coded-phy >/dev/null 2>&1; then
     echo "FAIL  coded-phy builds without the chip feature nrf52833"
     FAILED=1

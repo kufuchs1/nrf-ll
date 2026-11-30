@@ -253,10 +253,14 @@ impl IdentityAddress {
     #[must_use = "the address is only read"]
     pub const fn peer(self) -> Peer { self.0 }
 
-    /// `peer`, which a test gives as an identity address; it panics if it is
-    /// none.
-    #[cfg(test)]
-    pub(crate) const fn valid(peer: Peer) -> Self {
+    /// `peer`, which a test gives as an identity address, in the tests of
+    /// this crate and, with the feature `testing`, of a host's; it panics if
+    /// it is none.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use = "the address is only checked"]
+    pub const fn valid(peer: Peer) -> Self {
         assert!(Self::new(peer).is_some(), "not an identity address");
         Self(peer)
     }

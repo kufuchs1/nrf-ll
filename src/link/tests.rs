@@ -164,6 +164,24 @@ fn privacy_enable_mode_and_list_changes_are_enforced() {
     assert_eq!(link.add_peer(Peer::new([0xEE; 6], true), [0; 16], [0; 16]), Err(Error::Full));
 }
 
+/// The constructors a host's tests build the link layer's values with
+/// (feature `testing`) give what the link layer would hand over.
+#[test]
+fn the_test_constructors_build_what_the_link_layer_hands_over() {
+    let fragment = AclIn::for_test(true, 2, &[1, 2, 3]);
+    assert!(fragment.start() && fragment.encrypted() && fragment.key() == 2);
+    assert_eq!(fragment.payload(), &[1, 2, 3]);
+    let plain = AclIn::for_test(false, 0, &[0x5A; ACL_MAX + 1]);
+    assert!(!plain.start() && !plain.encrypted());
+    assert_eq!(plain.payload(), &[0x5A; ACL_MAX]);
+    let (peer, identity, local) = (Peer::new([1; 6], true), Peer::new([2; 6], false), Peer::new([3; 6], true));
+    let params = ConnectionParams::new(24, 0, 72);
+    let info = Info::for_test(Epoch::for_test(7), peer, Some(identity), local, params);
+    assert!(info.epoch == Epoch::for_test(7) && info.peer == peer && info.local == local);
+    assert!(info.identity == Some(identity) && info.params == params);
+    assert!(!info.directed && !info.local_generated && info.central_accuracy == 0);
+}
+
 #[test]
 fn info_keeps_the_addresses_on_the_air_and_the_identity_apart() {
     let shared = Shared::new();

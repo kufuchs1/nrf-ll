@@ -235,9 +235,13 @@ pub enum Error {
 pub struct Epoch(u32);
 
 impl Epoch {
-    /// The epoch with the generation `value`, for tests.
-    #[cfg(test)]
-    pub(crate) const fn for_test(value: u32) -> Self { Self(value) }
+    /// The epoch with the generation `value`, for the tests of this crate
+    /// and, with the feature `testing`, of a host's.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use = "the epoch is only built"]
+    pub const fn for_test(value: u32) -> Self { Self(value) }
 }
 
 /// Connection parameters in link layer units.
@@ -337,6 +341,27 @@ pub struct Info {
     /// `TxAdd` of the connection request). Pairing uses this address and
     /// [`Self::local`], not the identities.
     pub peer:             Peer,
+}
+
+impl Info {
+    /// A link `epoch` from the central `peer`, resolved to `identity`, to our
+    /// address `local`, which the link layer did not make, with `params`,
+    /// from undirected advertising and with a central accuracy of 0, for the
+    /// tests of this crate and, with the feature `testing`, of a host's:
+    /// another crate cannot build the non-exhaustive struct itself.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use = "the information is only built"]
+    pub const fn for_test(
+        epoch: Epoch,
+        peer: Peer,
+        identity: Option<Peer>,
+        local: Peer,
+        params: ConnectionParams,
+    ) -> Self {
+        Self { central_accuracy: 0, directed: false, epoch, identity, local, local_generated: false, params, peer }
+    }
 }
 
 /// How a link ended, as [`Counters::end`] gives it.
@@ -639,6 +664,21 @@ impl AclIn {
     #[inline]
     #[must_use = "the flag is only read"]
     pub const fn encrypted(&self) -> bool { self.key != 0 }
+
+    /// A fragment of `payload`, which `start`s an L2CAP message or not and
+    /// was received under the key generation `key` ([`Self::key`], 0 for
+    /// none), for the tests of this crate and, with the feature `testing`,
+    /// of a host's. A payload longer than [`ACL_MAX`] is cut there.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use = "the fragment is only built"]
+    pub const fn for_test(start: bool, key: u32, payload: &[u8]) -> Self {
+        let len = payload.len().min(ACL_MAX);
+        let mut data = [0; ACL_MAX];
+        data.get_mut(..len).unwrap_or_default().copy_from_slice(payload.get(..len).unwrap_or_default());
+        Self { data, key, len: len.saturating_cast(), start }
+    }
 
     /// The key generation the PDU was received under: 0 unencrypted, 1
     /// under the key of the link's first encryption start, and one more
