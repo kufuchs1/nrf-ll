@@ -12,6 +12,11 @@ The link layer started as the controller half of [nrf-ble](https://github.com/ku
 small host of its own. This crate keeps the link layer, drops that host and adds the HCI side, so any HCI host can
 handle GATT, pairing and bonding.
 
+A firmware that moves from nrf-ble's host to TrouBLE takes over some of that host's work itself: pairing policy,
+bond storage, Service Changed and Robust Caching, among others.
+[Moving from nrf-ble's host to TrouBLE](docs/moving-from-nrf-ble.md) lists those duties, what TrouBLE already does,
+and what would need a change in TrouBLE.
+
 ## Status
 
 Be clear about what has run where:
