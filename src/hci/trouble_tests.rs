@@ -938,8 +938,8 @@ fn trouble_s_advertising_with_a_timeout_or_a_number_of_events_ends_accept() {
             // the duration or the number of events ends the set.
             let first = Instant::from_secs(1);
             let mut end = None;
-            for index in 0..10 {
-                let at = first.saturating_add(Duration::from_millis(index * 100));
+            for index in 0_u64..10 {
+                let at = first.saturating_add(Duration::from_millis(index.saturating_mul(100)));
                 let counted =
                     shared.begin_advertising_event(at, length).and_then(|run| shared.advertising_event_sent(run));
                 if let Err(ended) = counted {
