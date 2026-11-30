@@ -621,6 +621,19 @@ struct RemoteRequest {
 }
 
 impl RemoteRequest {
+    /// Whether the request moves the anchor points alone: its longest
+    /// interval, its latency and its timeout are those in `current`, and
+    /// only its periodicity, reference event and offsets ask for anything.
+    /// Such a request never goes to the host (Core, Vol 6, Part B, 5.1.7.2);
+    /// Zephyr compares the same fields (`cu_have_params_changed` in
+    /// `ull_llcp_conn_upd.c`).
+    const fn anchor_only(&self, current: ConnectionParams) -> bool {
+        let [_, _, max0, max1, latency0, latency1, timeout0, timeout1, ..] = self.params;
+        u16::from_le_bytes([max0, max1]) == current.interval
+            && u16::from_le_bytes([latency0, latency1]) == current.latency
+            && u16::from_le_bytes([timeout0, timeout1]) == current.timeout
+    }
+
     /// The interval range, latency and timeout the central asks for: the
     /// first four fields, each least significant octet first.
     fn range(&self) -> ParamRange {
@@ -1777,7 +1790,12 @@ impl Connection {
     /// answers the central as the host decides: with its parameters and the
     /// central's offsets, or with a rejection. A host that does not answer
     /// in [`HOST_REPLY_US`] has the request rejected. Without a host that
-    /// decides, the link layer accepts any valid request. The answer waits
+    /// decides, the link layer accepts any valid request. A request that
+    /// moves the anchor points alone is accepted without the host, whatever
+    /// events it masked, with the interval in use as the only one the
+    /// central may pick (Core, Vol 6, Part B, 5.1.7.2; Zephyr's
+    /// `rp_cu_st_wait_conn_param_req_available` in `ull_llcp_conn_upd.c`).
+    /// The answer waits
     /// while an encryption procedure runs: it would get in its way, and
     /// behind our `LL_START_ENC_REQ` it would go out plain to a central that
     /// decrypts it.
@@ -1788,7 +1806,9 @@ impl Connection {
         }
         let Some(request) = self.remote_request else { return };
         let idle = self.encryption.phase.is_idle();
-        if request.asked.is_none() && !shared.host_decides_parameters() {
+        let current = self.current_params();
+        let anchor_only = request.anchor_only(current);
+        if request.asked.is_none() && (anchor_only || !shared.host_decides_parameters()) {
             if !idle {
                 return;
             }
@@ -1797,6 +1817,11 @@ impl Connection {
             let mut response: [u8; 24] = [0; 24];
             response[0] = OP_CONNECTION_PARAM_RSP;
             response[1..].copy_from_slice(&request.params);
+            if anchor_only {
+                // A shorter interval the central would also take is the
+                // host's to allow: only the anchor points move.
+                [response[1], response[2]] = current.interval.to_le_bytes();
+            }
             self.enqueue(Llid::Control, &response);
             self.remote_update = Some(now.after(PROCEDURE_TIMEOUT_US));
             return;

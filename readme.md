@@ -165,7 +165,10 @@ Behaviour worth knowing:
   host drops them the same way (`conn.c` `bt_acl_recv`). Which channels a PDU may use stays the host's to check.
 - **Handles** count up from 0 to 0x0EFF and wrap, so a command for a link that ended cannot reach the next one.
 - **Masked events** are answered as Zephyr's controller does: a masked Long Term Key Request gets the negative reply,
-  a masked Remote Connection Parameter Request is rejected with Unsupported Remote Feature (0x1A). A link whose
+  a masked Remote Connection Parameter Request is rejected with Unsupported Remote Feature (0x1A). A central's
+  request that moves the anchor points alone (the longest interval, the latency and the timeout those in use) never
+  reaches the host, masked or not: the link layer accepts it with the interval in use as the only one, as the
+  specification says (Core, Vol 6, Part B, 5.1.7.2) and Zephyr's controller does. A link whose
   connection complete event the host masked is never reported, nor its data or its end. A link that ended before the
   host read its connection complete event is still reported, with Advertising Set Terminated, and then its end: the
   host learns from these that advertising stopped.
@@ -404,6 +407,10 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
   for it complete at once with 0x1A; an unknown response to our version indication ends the link with 0x24. A
   refusal that names nothing of ours that runs no longer marks a procedure that never started as done.
 - The key request waits behind a retained link start instead of overtaking it.
+- A central's connection parameter request that moves the anchor points alone is accepted by the link layer instead
+  of going to a host that decides on such requests (Core, Vol 6, Part B, 5.1.7.2), so a host that masked LE Remote
+  Connection Parameter Request no longer has it rejected with 0x1A; the response names the interval in use as the
+  only one, so the central cannot change the interval without the host.
 - A central's `LL_PHY_REQ` that names no PHY this side has gets `LL_PHY_RSP` instead of `LL_REJECT_EXT_IND` with
   0x20. Reserved channel map bits no longer refuse a connection request or end the link, and are cleared from the
   map `ConnectInd` hands on. A PDU of the reserved LLID, or a Start or Control PDU without payload, is acknowledged and

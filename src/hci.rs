@@ -90,7 +90,9 @@
 //! gathered, are overwritten after use. A key request the
 //! host masked is answered negatively at once, and a central's connection
 //! parameter request it masked is rejected with Unsupported Remote Feature
-//! (0x1A), as Zephyr's controller does.
+//! (0x1A), as Zephyr's controller does. A request that moves the anchor
+//! points alone never reaches the host: the link layer accepts it (Core,
+//! Vol 6, Part B, 5.1.7.2).
 //!
 //! # Flow control
 //!
@@ -848,8 +850,9 @@ impl<'shared, const PDU: usize> Hci<'shared, PDU> {
     #[must_use = "the transport is only created"]
     pub fn sized(shared: &'shared Shared) -> Self {
         let link = Link::new(shared);
-        // A central's connection parameter requests go to the host, which
-        // answers them, or has them rejected by masking their event.
+        // A central's connection parameter requests that change parameters
+        // go to the host, which answers them, or has them rejected by
+        // masking their event.
         link.set_host_decides_params(true);
         Self { link, responses: Channel::new(), state: Mutex::new(State::new()), written: Signal::new() }
     }

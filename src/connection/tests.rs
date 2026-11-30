@@ -12,8 +12,9 @@ mod unknown;
 use super::{encryption::KeyLookup, *};
 use crate::{
     channel::Hopping,
+    hci::Hci,
     link::{self, Epoch, Link, ParamRange},
-    pdu::BUFFER_LEN,
+    pdu::{BUFFER_LEN, Peer},
 };
 use alloc::{vec, vec::Vec};
 use core::{iter::from_fn, ops::RangeInclusive};
@@ -2588,6 +2589,167 @@ fn a_host_that_does_not_answer_has_the_request_rejected() {
             .map(|queued| queued.data[..3] == [OP_REJECT_EXT_IND, OP_CONNECTION_PARAM_REQ, 0x3B]),
         Some(true)
     );
+}
+
+/// A connection parameter request that moves the anchor points of the
+/// tests' links alone: intervals 6 to 12 (the longest the one in use),
+/// latency 0, timeout 600, preferred periodicity 2, reference event 7 and
+/// one offset, 3.
+const fn anchor_request() -> [u8; 24] {
+    [
+        OP_CONNECTION_PARAM_REQ,
+        6,
+        0,
+        12,
+        0,
+        0,
+        0,
+        0x58,
+        0x02,
+        2,
+        7,
+        0,
+        3,
+        0,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+    ]
+}
+
+/// Polls the host's read of `hci` once: the code and first parameter octet
+/// of the event it reads, `None` if nothing waits.
+fn host_event(hci: &Hci<'_>) -> Option<(u8, u8)> {
+    use bt_hci::{ControllerToHostPacket, transport::Transport as _};
+    use core::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let mut buffer = [0; 64];
+    let mut read = pin!(hci.read::<ControllerToHostPacket<'_>>(&mut buffer));
+    match read.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(Ok(ControllerToHostPacket::Event(event))) => Some((event.kind.0, *event.data.first()?)),
+        Poll::Ready(_) | Poll::Pending => None,
+    }
+}
+
+/// A transport whose host unmasked the LE meta event with LE Connection
+/// Complete, and with `requests` LE Remote Connection Parameter Request,
+/// and knows of a link of the tests' parameters.
+fn host_with_link(shared: &Shared, requests: bool) -> Hci<'_> {
+    use bt_hci::{
+        cmd::{controller_baseband::SetEventMask, le::LeSetEventMask},
+        param::{EventMask, LeEventMask},
+        transport::Transport as _,
+    };
+    use core::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let hci = Hci::new(shared);
+    let le = LeEventMask::new().enable_le_conn_complete(true).enable_le_remote_conn_parameter_request(requests);
+    for written in [
+        pin!(hci.write(&SetEventMask::new(EventMask::new().enable_le_meta(true))))
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop())),
+        pin!(hci.write(&LeSetEventMask::new(le))).as_mut().poll(&mut Context::from_waker(Waker::noop())),
+    ] {
+        assert!(matches!(written, Poll::Ready(Ok(()))));
+    }
+    // Both commands complete.
+    assert_eq!(host_event(&hci), Some((0x0E, 1)));
+    assert_eq!(host_event(&hci), Some((0x0E, 1)));
+    shared.set_connected(true);
+    let epoch = shared.set_info(
+        (Peer::new([1; 6], false), None, Peer::new([2; 6], false)),
+        ConnectionParams::new(12, 0, 600),
+        (5, false),
+    );
+    assert!(shared.try_push_event(Event::Connected(epoch)));
+    assert_eq!(host_event(&hci), Some((0x3E, 0x01)));
+    hci
+}
+
+#[test]
+fn a_request_that_moves_the_anchor_points_alone_never_reaches_the_host() {
+    for shared in [Shared::new(), Shared::with_all_events()] {
+        shared.set_connected(true);
+        let mut link = encrypted();
+        link.handle_control(&anchor_request(), true);
+        link.drive_remote_request(At(0), &shared);
+        assert_eq!(shared.take_event(), None);
+        assert!(link.notifications.iter().all(Option::is_none));
+        assert!(link.remote_request.is_none() && link.remote_update.is_some());
+        // The central may move the anchor points as it asked, on the
+        // interval in use.
+        let response = *assert_some!(link.queue.front());
+        assert_eq!(usize::from(response.len), 24);
+        assert_eq!(response.data[..9], [OP_CONNECTION_PARAM_RSP, 12, 0, 12, 0, 0, 0, 0x58, 0x02]);
+        assert_eq!(response.data[9..24], anchor_request()[9..]);
+    }
+}
+
+#[test]
+fn a_request_that_changes_a_parameter_goes_to_a_host_that_decides() {
+    // The longest interval, the latency and the timeout, each changed by one.
+    for octet in [3, 5, 7] {
+        let shared = Shared::with_all_events();
+        shared.set_connected(true);
+        let mut request = anchor_request();
+        if let Some(changed) = request.get_mut(octet) {
+            *changed = changed.wrapping_add(1);
+        }
+        let mut link = encrypted();
+        link.handle_control(&request, true);
+        link.drive_remote_request(At(0), &shared);
+        assert!(link.queue.is_empty());
+        assert!(matches!(shared.take_event(), Some(Event::ParamsRequested(_))));
+    }
+}
+
+#[test]
+fn a_masked_host_has_only_changed_parameters_rejected() {
+    for unmasked in [false, true] {
+        let shared = Shared::new();
+        let hci = host_with_link(&shared, unmasked);
+        // Only the anchor points move: answered without the host, which
+        // reads nothing, whatever it masked.
+        let mut moved = encrypted();
+        moved.handle_control(&anchor_request(), true);
+        moved.drive_remote_request(At(0), &shared);
+        assert_eq!(host_event(&hci), None);
+        assert_eq!(
+            moved.queue.front().map(|queued| queued.data[..5] == [OP_CONNECTION_PARAM_RSP, 12, 0, 12, 0]),
+            Some(true)
+        );
+        // The latency changes: the host decides, and a host that masked the
+        // event has the request rejected with Unsupported Remote Feature.
+        let mut changed = encrypted();
+        changed.handle_control(&parameter_request(OP_CONNECTION_PARAM_REQ), true);
+        changed.drive_remote_request(At(0), &shared);
+        if unmasked {
+            // LE Remote Connection Parameter Request.
+            assert_eq!(host_event(&hci), Some((0x3E, 0x06)));
+            assert!(changed.queue.is_empty());
+        } else {
+            assert_eq!(host_event(&hci), None);
+            changed.drive_remote_request(At(1000), &shared);
+            let rejected = changed
+                .queue
+                .front()
+                .map(|queued| queued.data[..3] == [OP_REJECT_EXT_IND, OP_CONNECTION_PARAM_REQ, 0x1A]);
+            assert_eq!(rejected, Some(true));
+        }
+    }
 }
 
 #[test]
