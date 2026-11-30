@@ -379,6 +379,10 @@ pub struct Counters {
     /// the clock's restart before an event, despite
     /// [`Self::crystal_lead_us`], or stopped while in use.
     pub late_crystal:    u32,
+    /// Radio starts and turnarounds that were set up only after their time,
+    /// by a CPU held up past them, or that did not come: each counts as
+    /// that packet lost, an event whose receiver did not start as missed.
+    pub late_starts:     u32,
     /// Events the link layer listened at without hearing the central.
     pub missed:          u32,
     /// New data PDUs received.
@@ -410,6 +414,7 @@ impl Counters {
         end:             None,
         events:          0,
         late_crystal:    0,
+        late_starts:     0,
         missed:          0,
         received:        0,
         retransmissions: 0,

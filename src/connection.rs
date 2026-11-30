@@ -330,6 +330,14 @@ pub struct Stats {
     /// Answers without an acknowledgement in place only after the radio
     /// started sending: our PDU went out with its previous flags.
     pub late_noack:        u32,
+    /// Radio starts and turnarounds that were set up only after their
+    /// time, by a CPU held up past them (interrupt latency, a flash
+    /// operation, a long critical section), or that did not come: the
+    /// receiver's start at an event, our answer, or the reception after it.
+    /// Each counts as that packet lost: an event whose receiver did not
+    /// start is missed ([`Self::missed`]), and one whose answer or later
+    /// packet did not go ends there.
+    pub late_starts:       u32,
     /// Connection events without a packet from the central.
     pub missed:            u32,
     /// Longest preparation of the next PDU between events, copy and
@@ -776,6 +784,21 @@ struct Update {
     win_offset: Micros,
     /// Transmit window size.
     win_size:   Micros,
+}
+
+/// What an answer within the interframe space came to
+/// ([`Connection::respond`]).
+#[derive(Clone, Copy)]
+struct Answered {
+    /// Whether the answer was in place only after the radio had started
+    /// sending it.
+    late:     bool,
+    /// Whether the event goes on after the answer.
+    more:     bool,
+    /// Whether the turnaround after the answer was set before the answer
+    /// ended. On the nRF51 the answer sets it; on the nRF52 chips the
+    /// exchange does, once TIMER1 started the answer, and it is true here.
+    switched: bool,
 }
 
 /// The receive window of an event: when the radio starts, and the latest
@@ -1419,6 +1442,10 @@ impl Connection {
         self.flush_notifications(shared);
     }
 
+    /// Counts a radio start or a turnaround that was set up only after its
+    /// time, or did not come ([`Stats::late_starts`]).
+    const fn count_late_start(&mut self) { self.stats.late_starts = self.stats.late_starts.wrapping_add(1); }
+
     /// The slot of the PDU on the air until the central acknowledges it.
     const fn current(&self) -> &TxSlot { self.slot(self.cur) }
 
@@ -1739,6 +1766,12 @@ impl Connection {
         // its ready time.
         radio.clear_ready();
         let Some(ahead) = clock.receive_ahead(radio, enable) else {
+            // The start passed before its compare was armed, which would then
+            // never fire: a CPU held up past it. The event is missed, as
+            // Zephyr aborts an event whose start passed in its prepare
+            // (`lll_preempt_calc` in `lll_peripheral.c`): no anchor, the
+            // supervision timeout runs on, and the next window widens.
+            self.count_late_start();
             clock.cancel_start();
             radio.disable();
             crypto::disarm();
@@ -1750,7 +1783,13 @@ impl Connection {
         // What the setup since TIMER0's restart left of `SETUP_US`.
         self.stats.setup_us_max = self.stats.setup_us_max.max(SETUP.saturating_sub(ahead).0);
         self.start_decryption(radio);
-        clock.wait_started();
+        if !clock.wait_started(enable) {
+            // A start that did not come although it was ahead when armed:
+            // missed as well, rather than waited for forever.
+            self.count_late_start();
+            self.stop_listening(radio);
+            return None;
+        }
         let ready = if cfg!(feature = "defmt") { Self::poll_ready(radio, clock, enable, deadline) } else { None };
         if let Some(ramp) = ready {
             self.reception.ready(self.phy, ramp);
@@ -1766,7 +1805,7 @@ impl Connection {
         loop {
             radio.wait_end();
             let fits = !asymmetric && clock.end_time().after(self.exchange_budget_us).reached_by(close_by);
-            let Some((more, late)) = self.respond(radio, clock, rx, fits, shared) else {
+            let Some(answered) = self.respond(radio, clock, rx, fits, shared) else {
                 radio.disable();
                 crypto::disarm();
                 // A decryption the answer did not wait for, or one that
@@ -1774,37 +1813,11 @@ impl Connection {
                 self.stop_decryption();
                 return None;
             };
-            if asymmetric {
-                // The other PHY is set while the radio is disabled, and the
-                // answer started from TIMER0 in its place.
-                #[cfg(feature = "_nrf52")]
-                {
-                    radio.wait_disabled();
-                    radio.set_phy(self.tx_phy);
-                    #[cfg(not(feature = "coded-phy"))]
-                    if !clock.transmit_at(clock.end_time().after(Micros(self.tx_phy.response_offset_us(self.phy)))) {
-                        crypto::disarm();
-                        self.abort = Some(ERROR_HARDWARE_FAILURE);
-                        return None;
-                    }
-                    // On LE Coded the receive chain's delay depends on the
-                    // coding the central chose for its packet.
-                    #[cfg(feature = "coded-phy")]
-                    if !clock.transmit_at(
-                        clock.end_time().after(Micros(self.tx_phy.response_offset_us(radio.received(self.phy)))),
-                    ) {
-                        crypto::disarm();
-                        self.abort = Some(ERROR_HARDWARE_FAILURE);
-                        return None;
-                    }
-                }
-            } else {
-                // The switch started the answer; the next turnaround follows
-                // its end. On the nRF51 the answer set it already.
-                if !TURNAROUND_IN_ANSWER {
-                    radio.wait_switched();
-                    radio.set_turnaround(if more { Turnaround::Receive } else { Turnaround::None });
-                }
+            let Answered { late, more, switched: _ } = answered;
+            if !self.start_answer(radio, clock, asymmetric, answered) {
+                return Some(anchor);
+            }
+            if !asymmetric {
                 // Our answer took its buffer when it started: the reception
                 // after it gets `rx` now, not once our answer ended. A CPU
                 // held up by the preparation below would otherwise leave the
@@ -1838,8 +1851,14 @@ impl Connection {
                 return Some(anchor);
             }
             self.start_decryption(radio);
-            radio.wait_switched();
-            radio.set_turnaround(Turnaround::Transmit);
+            // A reception the turnaround did not start, or a packet that
+            // ended before the turnaround to answer it was set, is missed:
+            // the central sends it again at the next event.
+            if !radio.wait_switched() || !radio.set_turnaround_before_end(Turnaround::Transmit) {
+                self.count_late_start();
+                self.stop_listening(radio);
+                return Some(anchor);
+            }
             let listen_until =
                 clock.end_time().after(T_IFS_US).after(Micros(self.phy.address_offset_us())).after(RX_TAIL_US);
             let heard = Self::wait_address(radio, clock, listen_until);
@@ -2871,6 +2890,7 @@ impl Connection {
             end,
             events: self.stats.events,
             late_crystal: crystal.late.wrapping_sub(self.late_start),
+            late_starts: self.stats.late_starts,
             missed: self.stats.missed,
             received: self.stats.received,
             retransmissions: self.stats.retx,
@@ -2948,7 +2968,8 @@ impl Connection {
     /// packet with a CRC error is answered too, with the unacknowledged PDU
     /// again (Core, Vol 6, Part B, 4.5.6). Returns `None` if no answer may
     /// be sent, and otherwise whether the event goes on after the answer
-    /// (see [`Self::decide`]) and whether the answer came too late.
+    /// (see [`Self::decide`]), whether the answer came too late, and on the
+    /// nRF51 whether the turnaround after it came in time.
     ///
     /// The radio latches the packet pointer when the answer starts, about
     /// 140 us after the END on the nRF51, and sends whatever it points at.
@@ -2972,7 +2993,7 @@ impl Connection {
         rx: &PacketBuffer,
         fits: bool,
         shared: &Shared,
-    ) -> Option<(bool, bool)> {
+    ) -> Option<Answered> {
         // The decryption of the packet started at its access address; the
         // CCM must not start again at ours.
         crypto::disarm();
@@ -3004,12 +3025,17 @@ impl Connection {
         // SAFETY: the slots belong to this connection, and the exchange
         // disables the radio before it returns.
         unsafe { radio.set_buffer(buffer) }
-        if TURNAROUND_IN_ANSWER {
+        let (sent, switched) = if TURNAROUND_IN_ANSWER {
             // Before our answer ends, also a late one: the radio's own
-            // turnaround follows that END (see `switch_tifs`).
-            radio.wait_switched();
-            radio.set_turnaround(if decision.follow.more { Turnaround::Receive } else { Turnaround::None });
-        }
+            // turnaround follows that END (see `switch_tifs`). A DISABLED
+            // that did not come started no answer; a turnaround set after
+            // our answer's DISABLED leaves the event to end.
+            let sent = radio.wait_switched();
+            let next = if decision.follow.more { Turnaround::Receive } else { Turnaround::None };
+            (sent, sent && radio.set_turnaround_before_end(next))
+        } else {
+            (true, true)
+        };
         let late = radio.tx_started();
         let answer_us = clock.now().since(clock.end_time());
         if self.encryption.phase.rx_on() && len == 0 {
@@ -3021,7 +3047,10 @@ impl Connection {
         let rssi = radio.rssi();
         self.reception.heard(self.phy, rssi);
         self.after_answer(decision, rx, (rssi, late, answer_us), shared);
-        Some((decision.follow.more, late))
+        if !sent {
+            self.unsent_answer();
+        }
+        Some(Answered { late, more: decision.follow.more, switched })
     }
 
     /// Runs connection events until the connection ends, exchanging data and
@@ -3308,6 +3337,60 @@ impl Connection {
         if second { &mut self.slots.1 } else { &mut self.slots.0 }
     }
 
+    /// Starts our answer once [`Self::respond`] put it in place, and on the
+    /// nRF52 chips sets the turnaround after it, as `answered` and
+    /// `asymmetric` call for: from TIMER0 on the other PHY, or from the
+    /// turnaround TIMER1 or the nRF51's shortcut started at the central's
+    /// END. Returns false, with the radio disabled, if the event ends here.
+    ///
+    /// An answer whose start passed before it was armed, or that did not
+    /// come, does not go out: the central misses it, sends its packet again,
+    /// and the link goes on, as after an answer lost on the air. An answer
+    /// that ended before the turnaround after it was set leaves the radio
+    /// without a turnaround to the central's next packet, which is missed,
+    /// and the turnaround set before, to send, may have started a second
+    /// answer, which disabling the radio stops. Either way the event ends,
+    /// as Zephyr's ends once its radio ISR missed a packet.
+    fn start_answer(
+        &mut self,
+        radio: &mut Radio<'_>,
+        clock: &mut Clock<'_>,
+        asymmetric: bool,
+        answered: Answered,
+    ) -> bool {
+        let mut switched = answered.switched;
+        let started = if asymmetric {
+            Self::start_other_phy(radio, clock, (self.tx_phy, self.phy))
+        } else if TURNAROUND_IN_ANSWER {
+            // The nRF51's shortcut started it, and the answer set the next
+            // turnaround already.
+            true
+        } else {
+            // The switch started the answer; the next turnaround follows its
+            // end.
+            let started = radio.wait_switched();
+            let next = if answered.more { Turnaround::Receive } else { Turnaround::None };
+            switched = started && radio.set_turnaround_before_end(next);
+            started
+        };
+        if !started {
+            self.count_late_start();
+            self.unsent_answer();
+            clock.cancel_start();
+            radio.disable();
+            crypto::disarm();
+            self.stop_decryption();
+            return false;
+        }
+        if !switched {
+            self.count_late_start();
+            radio.disable();
+            crypto::disarm();
+            return false;
+        }
+        true
+    }
+
     /// Lets the access address start the decryption [`Self::arm_decryption`]
     /// armed, once its key stream is complete ([`crypto::start_on_address`]).
     /// A packet whose decryption did not start is taken as not received.
@@ -3317,6 +3400,27 @@ impl Connection {
         }
         self.encryption.armed = crypto::start_on_address(|| radio.has_address());
     }
+
+    /// Sets the other PHY of an asymmetric answer, `tx_phy` of
+    /// `(tx_phy, rx_phy)`, while the radio is disabled, and starts the
+    /// answer from TIMER0 one interframe space after the central's END on
+    /// `rx_phy`. Returns whether it started.
+    #[cfg(feature = "_nrf52")]
+    fn start_other_phy(radio: &mut Radio<'_>, clock: &mut Clock<'_>, (tx_phy, rx_phy): (Phy, Phy)) -> bool {
+        radio.wait_disabled();
+        radio.set_phy(tx_phy);
+        #[cfg(not(feature = "coded-phy"))]
+        let start = clock.end_time().after(Micros(tx_phy.response_offset_us(rx_phy)));
+        // On LE Coded the receive chain's delay depends on the coding the
+        // central chose for its packet.
+        #[cfg(feature = "coded-phy")]
+        let start = clock.end_time().after(Micros(tx_phy.response_offset_us(radio.received(rx_phy))));
+        clock.transmit_at(start) && clock.wait_started(start)
+    }
+
+    /// The nRF51 has LE 1M alone, so its answers are never asymmetric.
+    #[cfg(feature = "nrf51")]
+    const fn start_other_phy(_radio: &mut Radio<'_>, _clock: &mut Clock<'_>, _phys: (Phy, Phy)) -> bool { false }
 
     /// Starts the procedures of this side while no other runs: once the link
     /// is encrypted the feature exchange, then asking for LE 2M, and at any
@@ -3570,6 +3674,15 @@ impl Connection {
             _ => false,
         }
     }
+
+    /// Takes an answer that was decided but did not go out, as its start
+    /// came too late: the central did not hear it and sends its packet
+    /// again, which acknowledges nothing of ours. That loss is ours, not the
+    /// path's, as after a late answer, so the power control does not count
+    /// it ([`Self::after_answer`]). The decision stands: a packet it took
+    /// comes again as a retransmission, and our PDU waits for its
+    /// acknowledgement.
+    const fn unsent_answer(&mut self) { self.late_answer = true; }
 
     /// Sleeps until an access address arrives or `deadline` passes, woken by
     /// a timer compare instead of polling. Returns whether one arrived.

@@ -23,6 +23,10 @@ pub const PPI_SWITCH_ENABLE: usize = 5;
 pub const SET_IN_ANSWER: bool = false;
 /// TIMER1 ticks per microsecond, at 16 MHz.
 const SWITCH_TICKS_PER_US: u32 = 16;
+/// Longest wait for the turnaround's compare once the packet before it
+/// ended: the interframe space, which bounds the compare's offset, and as
+/// much again for the CPU's wake.
+const WAIT_US: u32 = 300;
 
 /// Sets what `radio` does after the current packet, timed for its PHY.
 #[inline]
@@ -58,6 +62,18 @@ pub fn arm(radio: &Radio<'_>, turnaround: Turnaround) {
     });
 }
 
+/// Whether the turnaround [`arm`] just set came before the END of the
+/// packet under way, which starts TIMER1 through PPI: the END event of the
+/// packet before must have been cleared. A turnaround set after that END
+/// never starts, and the one it replaced may have started already; the
+/// caller then disables the radio.
+#[inline]
+#[must_use = "a late turnaround leaves the radio to be disabled"]
+pub fn armed_in_time() -> bool {
+    compiler_fence(Ordering::SeqCst);
+    REGS.events_end().read() == 0
+}
+
 /// Sets up TIMER1 and the PPI channels that time the turnarounds.
 #[inline]
 pub fn init() {
@@ -77,13 +93,18 @@ pub fn init() {
 }
 
 /// Sleeps until the turnaround enabled the radio again, and clears the
-/// disabled event of the packet before it.
+/// disabled event of the packet before it. Returns whether it did: TIMER1
+/// starts only at an END that came after the turnaround was armed, and a
+/// compare that never comes ends the wait after [`WAIT_US`] on the RTC.
+/// Call it once the packet before the turnaround ended.
 #[inline]
-pub fn wait() {
+#[must_use = "a turnaround that did not come leaves the radio to be disabled"]
+pub fn wait() -> bool {
     SWITCH.intenset().write(|w| w.set_compare(0, true));
-    sleep::until(|| SWITCH.events_compare(0).read() != 0);
+    let switched = sleep::until_within(WAIT_US, || SWITCH.events_compare(0).read() != 0);
     SWITCH.intenclr().write(|w| w.set_compare(0, true));
     SWITCH.events_compare(0).write_value(0);
     REGS.events_disabled().write_value(0);
     compiler_fence(Ordering::SeqCst);
+    switched
 }

@@ -8,10 +8,10 @@
 //! The radio is modelled as the nRF51 latches its packet pointer: the
 //! connection points it at the PDU on the air at the access address, and an
 //! answer that comes too late goes out as that buffer held it then. Faults
-//! are injected per exchange: late answers, lost and corrupted packets each
-//! way. A radio that sends the received packet back on a late answer shows
-//! two new packets in three events, and an `LL_FEATURE_RSP` that never
-//! arrives.
+//! are injected per exchange: late answers, answers whose start came too
+//! late to go out at all, lost and corrupted packets each way. A radio that
+//! sends the received packet back on a late answer shows two new packets in
+//! three events, and an `LL_FEATURE_RSP` that never arrives.
 
 extern crate alloc;
 
@@ -57,11 +57,15 @@ struct Faults {
     lost:       u32,
     /// Packets of the central we miss entirely, which ends the event.
     missed:     u32,
+    /// Answers decided but not sent, as their start or turnaround came
+    /// too late, which ends the event.
+    unsent:     u32,
 }
 
 impl Faults {
     /// No faults.
-    const NONE: Self = Self { late_ack: 0, late_noack: 0, missed: 0, corrupted: 0, lost: 0 };
+    const NONE: Self =
+        Self { late_ack: 0, late_noack: 0, missed: 0, corrupted: 0, lost: 0, unsent: 0 };
 }
 
 /// A small generator for the faults.
@@ -296,6 +300,13 @@ impl Sim {
             };
             let rx = self.rx;
             self.link.after_answer(decision, &rx, (None, late, Micros(0)), &self.shared);
+            // An answer the radio did not start, as `start_answer` finds it:
+            // nothing goes out, and the event ends. A late answer started.
+            if !late && self.random.chance(self.faults.unsent) {
+                self.link.count_late_start();
+                self.link.unsent_answer();
+                break;
+            }
             if chip::PREPARE_IN_EVENT && decision.follow.more && !late && !self.link.next_ready {
                 self.link.prepare_next(&self.shared);
             }
@@ -476,6 +487,7 @@ fn a_thousand_links_with_random_faults_lose_nothing_and_never_echo() {
             missed:     rate.strict_div(4),
             corrupted:  rate.strict_div(4),
             lost:       rate.strict_div(4),
+            unsent:     rate.strict_div(4),
         };
         let mut sim = Sim::new(seed, faults, Late::Latched, seed.strict_rem(2) == 1);
         sim.run();
@@ -483,6 +495,25 @@ fn a_thousand_links_with_random_faults_lose_nothing_and_never_echo() {
         // make the central acknowledge ours in a retransmission.
         let stats = sim.link.stats;
         assert!(stats.retx_with_ack <= stats.late_noack, "seed {seed}: {} > {}", stats.retx_with_ack, stats.late_noack);
+    }
+}
+
+#[test]
+fn answers_whose_start_came_too_late_are_lost_and_the_link_goes_on() {
+    for encrypted in [false, true] {
+        // A third of the answers do not go out, as a CPU held up past their
+        // start: the central sends its packet again, and everything still
+        // arrives once, in order, with no echo.
+        let unsent = Faults { unsent: 300, ..Faults::NONE };
+        let mut sim = Sim::new(5, unsent, Late::Latched, encrypted);
+        let level = for_phy_mut(&mut sim.link.power, sim.link.tx_phy).level();
+        sim.run();
+        let stats = sim.link.stats;
+        assert!(stats.late_starts > 0);
+        assert!(stats.retx > 0);
+        assert_eq!(stats.retx_with_ack, 0);
+        // The losses were ours, not the path's: the transmit power holds.
+        assert_eq!(for_phy_mut(&mut sim.link.power, sim.link.tx_phy).level(), level);
     }
 }
 

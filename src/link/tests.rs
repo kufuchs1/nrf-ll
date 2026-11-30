@@ -1,11 +1,20 @@
 //! Tests of the typed link API.
 
 use super::*;
+#[cfg(feature = "directed-advertising")]
+use crate::test_aes;
 use core::{
     future::Future,
     pin::pin,
     task::{Context, Poll, Waker},
 };
+
+/// The output of `$future`, polled once, which must not block.
+macro_rules! run {
+    ($future:expr) => {
+        assert_some!(poll_once($future), "operation unexpectedly blocked")
+    };
+}
 
 /// The directed advertising type a host uses: high duty cycle with legacy
 /// advertising, low duty cycle with extended advertising.
@@ -15,13 +24,6 @@ const DIRECTED: Kind = Kind::DirectedHighDuty;
 /// advertising, low duty cycle with extended advertising.
 #[cfg(all(feature = "directed-advertising", feature = "extended-advertising"))]
 const DIRECTED: Kind = Kind::DirectedLowDuty;
-
-/// The output of `$future`, polled once, which must not block.
-macro_rules! run {
-    ($future:expr) => {
-        assert_some!(poll_once($future), "operation unexpectedly blocked")
-    };
-}
 
 /// The identity resolving key of the sample of the random address hash
 /// function ah (Core, Vol 3, Part H, D.7), least significant octet first.
@@ -878,7 +880,7 @@ fn a_planned_event_converts_to_the_host_time_both_ways() {
 
 /// Software AES-128 in place of the ECB.
 #[cfg(feature = "directed-advertising")]
-fn software(key: [u8; 16], block: [u8; 16]) -> [u8; 16] { crate::test_aes::software(key, block) }
+fn software(key: [u8; 16], block: [u8; 16]) -> [u8; 16] { test_aes::software(key, block) }
 
 #[cfg(feature = "directed-advertising")]
 #[test]
