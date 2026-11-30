@@ -105,7 +105,7 @@ is ordinary `bt-hci`, and turns each command into a call of the link API.
 |---|---|
 | Controller | Reset, Set Event Mask, Set Event Mask Page 2, Read Local Version Information, Read Local Supported Commands, Read Local Supported Features, Read `BD_ADDR`, Set Controller To Host Flow Control (off only), Host Buffer Size, Host Number Of Completed Packets |
 | Link | Disconnect, Read Remote Version Information, Read RSSI, Read and Write Authenticated Payload Timeout |
-| LE controller | LE Set Event Mask, LE Read Buffer Size (v1 and v2), LE Read Local Supported Features, LE Set Random Address, LE Rand, LE Encrypt |
+| LE controller | LE Set Event Mask, LE Read Buffer Size (v1 and v2), LE Read Local Supported Features, LE Read Supported States, LE Set Random Address, LE Rand, LE Encrypt |
 | Advertising | Legacy: LE Set Advertising Parameters, Data, Scan Response Data, Enable, LE Read Advertising Physical Channel Tx Power. With `extended-advertising`: LE Set Advertising Set Random Address, LE Set Extended Advertising Parameters (v1), Data, Scan Response Data, Enable, LE Read Maximum Advertising Data Length, LE Read Number of Supported Advertising Sets, LE Remove and Clear Advertising Sets |
 | Filter and privacy | LE Read Filter Accept List Size, LE Clear, Add and Remove Filter Accept List, LE Add, Remove and Clear Resolving List, LE Read Resolving List Size, LE Set Address Resolution Enable, LE Set Resolvable Private Address Timeout, LE Set Privacy Mode |
 | Connection | LE Connection Update, LE Read Remote Features, LE Remote Connection Parameter Request Reply and Negative Reply, LE Set Data Length, LE Read and Write Suggested Default Data Length, LE Read Maximum Data Length, LE Read PHY, LE Set Default PHY, LE Set PHY |
@@ -114,7 +114,7 @@ is ordinary `bt-hci`, and turns each command into a call of the link API.
 Everything else, the central and observer roles among it, gets Unknown HCI Command (0x01), as from a controller built
 without them, and Read Local Supported Commands lists exactly the table above.
 
-Events: Disconnection Complete, Encryption Change (v1, or v2 once unmasked), Encryption Key Refresh Complete, Read
+Events: Disconnection Complete, Encryption Change, Encryption Key Refresh Complete, Read
 Remote Version Information Complete, Number Of Completed Packets, Data Buffer Overflow, Authenticated Payload Timeout
 Expired, and the LE events Connection Complete, Enhanced Connection Complete (v1, with the local and the peer's
 resolvable private address), Connection Update Complete, Read Remote Features Complete, Long Term Key Request,
@@ -134,9 +134,15 @@ Behaviour worth knowing:
 - **Masked events** are answered as Zephyr's controller does: a masked Long Term Key Request gets the negative reply,
   a masked Remote Connection Parameter Request is rejected with Unsupported Remote Feature (0x1A). A link whose
   connection complete event the host masked is never reported, nor its data or its end.
+- **Encryption Change** is always the first version, as Zephyr's controller sends it, also when the host unmasks the
+  second: it would add only the key size, which is always 16 octets here, and TrouBLE handles the first alone.
 - **Extended advertising** has one set: connectable undirected, or connectable directed at low duty cycle, without scan
   response data. A duration or a maximum number of events is refused with 0x11, as the link layer advertises until a
-  central connects or the host stops it.
+  central connects or the host stops it. Beside it the legacy advertising commands get Command Disallowed (0x0C), as
+  the specification has it for the mix; disabling legacy advertising succeeds. With TrouBLE, enable its feature
+  `extended-advertising` and advertise with `advertise_ext`.
+- **The lock** around the transport's state is Embassy's `PanicRawMutex`, which holds no interrupts off, so the
+  transport never delays the link layer. Use the transport from one executor in thread mode.
 
 ## Security
 
@@ -149,9 +155,13 @@ The link layer's security does not depend on the host, and the transport keeps i
   ATT server does, can never take a write that arrived unencrypted, or under a key it has not yet seen confirmed, for
   one under the new key. Data under a key whose event never came, because the link ended first, is dropped.
 - **The encryption procedure.** From the central's `LL_ENC_REQ` or `LL_PAUSE_ENC_REQ` until the procedure finished,
-  the central may send only the procedure's next PDU or `LL_TERMINATE_IND` (Core, Vol 6, Part B, 5.1.3); any data
-  ends the link unanswered. The one exception is the specification's own: an `LL_UNKNOWN_RSP` that answers a
-  procedure of ours still waiting ends that procedure with Unsupported Remote Feature (0x1A).
+  the central may send only the procedure's next PDU or `LL_TERMINATE_IND` (Core, Vol 6, Part B, 5.1.3). Anything
+  else ends the link with MIC Failure (0x3D), as the specification asks and Zephyr does; data is never acknowledged.
+  The one exception is the specification's own (5.1.3.1): once our `LL_ENC_RSP` is queued, an `LL_UNKNOWN_RSP` that
+  answers a procedure this side started and that still waits (feature exchange, PHY, data length, connection
+  parameters, ping) ends that procedure with Unsupported Remote Feature (0x1A). During a key refresh it counts only
+  when it arrives encrypted, so an unauthenticated packet cannot switch off LE 2M or data length for the rest of the
+  link.
 - **Keys.** The long term key of LE Long Term Key Request Reply goes to the link layer, which overwrites it once the
   session key is derived, or when the link ends. The session key, IVs and CCM state are overwritten when the link
   ends, the resolving list's identity resolving keys when the host removes them or on a reset. The transport overwrites
@@ -234,7 +244,10 @@ a `Connection` 1248 and the link layer task's future 2120 on thumbv6m ([`src/chi
 - A radio start or turnaround armed after its time is a lost packet instead of a wait that never ends, in the
   connection, legacy and extended advertising and the scan response.
 - An `LL_UNKNOWN_RSP` for a procedure of ours that arrives while the central's encryption procedure runs ends that
-  procedure with 0x1A instead of the link (Core, Vol 6, Part B, 5.1.3.1).
+  procedure with 0x1A instead of the link (Core, Vol 6, Part B, 5.1.3.1), within the limits above; an unknown
+  response that names the central's own PHY procedure no longer ends it.
+- A PDU the encryption procedure does not allow ends the link with MIC Failure (0x3D) instead of 0x24.
+- An encryption event the link layer held back for lack of room is queued before the link's end is reported.
 
 ## Bring-up
 
