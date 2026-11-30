@@ -19,8 +19,22 @@
 //! compare written after its time never fires, and nothing else would end
 //! the wait. Its bound is an RTC0 compare of its own, so the CPU wakes once
 //! for it, and only if the start did not come.
+//!
+//! A wait in thread mode, such as an ECB block of the HCI transport or a
+//! synchronous RNG fill of the host's random number driver, shares the event
+//! register with the Embassy thread executor, which sleeps in `WFE` once a
+//! poll ends and whose wake of a task is a `SEV`. The register holds one
+//! event, and the first `WFE` of the wait may take an event that such a wake
+//! set earlier in the poll: with the task still queued the executor would
+//! then sleep until some unrelated interrupt. A wait in thread mode therefore
+//! ends with a `SEV`, which sets the event again; at worst the executor makes
+//! one pass that finds nothing to run. In an interrupt the return from it
+//! sets the event anyway, and the link layer's waits there go without one.
 
-use cortex_m::{asm, peripheral::SCB};
+use cortex_m::{
+    asm,
+    peripheral::{SCB, scb::VectActive},
+};
 use embassy_nrf::{
     interrupt::{self, InterruptExt as _},
     pac::RTC0 as RTC,
@@ -70,8 +84,16 @@ pub fn enable() {
     }
 }
 
+/// Sets the event register again in thread mode, where the thread
+/// executor's wake of a task may have been the event a wait took.
+fn restore_event() {
+    if SCB::vect_active() == VectActive::ThreadMode {
+        asm::sev();
+    }
+}
+
 /// Sleeps until `ready` holds, checking it on each wake.
-fn sleep<Ready>(mut ready: Ready)
+fn sleep<Ready>(ready: Ready)
 where
     Ready: FnMut() -> bool,
 {
@@ -79,19 +101,39 @@ where
     // wait before the radio driver exists, such as an ECB block, cannot
     // sleep forever.
     enable();
+    sleep_with(ready, clear, asm::wfe, restore_event);
+}
+
+/// Sleeps until `ready` holds, checking it on each wake: clears the wake
+/// sources with `clear` before each check, sleeps with `wait_for_event`, and
+/// ends with `restore`, which sets the event register again where the wait
+/// may have taken an event that someone else waits for.
+fn sleep_with<Ready, Clear, Wait, Restore>(
+    mut ready: Ready,
+    mut clear: Clear,
+    mut wait_for_event: Wait,
+    restore: Restore,
+) where
+    Ready: FnMut() -> bool,
+    Clear: FnMut(),
+    Wait: FnMut(),
+    Restore: FnOnce(),
+{
     while !ready() {
         clear();
         if ready() {
             break;
         }
-        asm::wfe();
+        wait_for_event();
     }
     clear();
+    restore();
 }
 
 /// Sleeps until `ready` holds. `ready` must only depend on events whose
-/// interrupt is enabled in their peripheral and disabled in the NVIC; one
-/// of them has to come.
+/// interrupt is enabled in their peripheral and disabled in the NVIC, or
+/// whose interrupt handler runs and so wakes the sleep by its return; one of
+/// them has to come.
 #[inline]
 pub fn until<Ready>(ready: Ready)
 where
@@ -172,6 +214,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::cell::Cell;
 
     /// Microseconds of `ticks` RTC ticks, rounded down.
     fn ticks_us(ticks: u32) -> u64 { u64::from(ticks).strict_mul(15_625).strict_div(512) }
@@ -227,5 +270,32 @@ mod tests {
                 }
             }
         }
+    }
+    /// A condition that holds at once costs no sleep.
+    #[test]
+    fn a_ready_condition_does_not_sleep() {
+        let sleeps = Cell::new(0_u32);
+        let clears = Cell::new(0_u32);
+        sleep_with(|| true, || clears.set(clears.get().strict_add(1)), || sleeps.set(1), || {});
+        assert_eq!((sleeps.get(), clears.get()), (0, 1));
+    }
+
+    /// A wait whose first `WFE` takes an event that was set before it, the
+    /// thread executor's wake of a task earlier in the poll, ends with the
+    /// event register set again, so the executor polls that task.
+    #[test]
+    fn a_wait_puts_back_the_event_it_took() {
+        let event = Cell::new(true);
+        let sleeps = Cell::new(0_u32);
+        let ready = || sleeps.get() >= 2;
+        // WFE returns at once and clears the register when it is set; it
+        // sleeps until the peripheral's event otherwise.
+        let wait = || {
+            event.set(false);
+            sleeps.set(sleeps.get().strict_add(1));
+        };
+        sleep_with(ready, || {}, wait, || event.set(true));
+        assert_eq!(sleeps.get(), 2);
+        assert!(event.get(), "the event the first WFE took is set again");
     }
 }

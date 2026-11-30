@@ -90,7 +90,9 @@ service whose value needs an encrypted link, Just Works pairing and a notificati
   interframe space. `EGU0_SWI0` at `P1` works on the nRF52 chips; on the nRF51 use `SWI0`, and keep in mind that its
   Cortex-M0 has two priority bits, so `P2` and `P3` are the same level there.
 - Bind the `RNG` interrupt to `nrf_ll::rng::on_interrupt` and enable it. Keep `RADIO`, `TIMER0`, `TIMER1` and `ECB`
-  disabled in the NVIC: the link layer sleeps on their events with `WFE` and polls the ECB.
+  disabled in the NVIC: the link layer sleeps on their events with `WFE` and polls the ECB. The transport's ECB blocks
+  and the synchronous RNG fills of the `embassy-crypto` driver sleep the same way in thread mode, and end with `SEV`,
+  so a wake of a task that their `WFE` took is not lost to Embassy's thread executor.
 - The link layer owns `RADIO`, `TIMER0`, `TIMER1` (nRF52), `RTC0`, `RNG`, the CCM and the ECB, the programmable PPI
   channels 0, 1, 3, 4 and 5 (18 with `coded-phy`, 9 and 11 on the nRF51), the fixed channels 20, 21, 25, 26 and 27,
   and the channel groups 0 and 1, and 4 on the nRF52 chips. It takes Embassy's tokens where they exist;
@@ -198,8 +200,9 @@ The link layer's security does not depend on the host, and the transport keeps i
   as long as the host sets; the link layer pings the central in time and reports the timeout.
 - **Random numbers.** With the feature `embassy-crypto` the hardware RNG, with its bias correction on, is
   embassy-crypto's global random number driver, which TrouBLE's security manager draws its keys, nonces and passkeys
-  from: no software generator and no seed in between. AES, AES-CMAC and P-256 stay with a software driver such as
-  embassy-crypto-rustcrypto, since the ECB has no decryption.
+  from: no software generator and no seed in between. A fill arms the data-ready interrupt before every sleep, so a
+  byte that the link layer's own consumer took in between does not leave it asleep. AES, AES-CMAC and P-256 stay with
+  a software driver such as embassy-crypto-rustcrypto, since the ECB has no decryption.
 - **Privacy.** Resolvable private addresses from the identity resolving key in the resolving list, renewed at the
   timeout the host sets, also while advertising runs, together with the target of directed advertising; the central's
   resolvable private address is resolved for the filter accept list, directed advertising and the connection complete
@@ -353,6 +356,9 @@ a `Connection` 1544 and the link layer task's future 2384 on thumbv6m ([`src/chi
   before its next event, instead of leaving the central's data of that event unacknowledged.
 - Private directed advertising accepts a connection request from the target on air also without address resolution,
   as Zephyr does, instead of refusing every central that does not answer from its identity.
+- A wait in thread mode, such as a synchronous RNG fill of the host or an ECB block, ends with `SEV`, so the thread
+  executor still runs a task whose wake its `WFE` took, and a synchronous RNG fill arms the data-ready interrupt before
+  every sleep instead of once, so a byte the link layer's asynchronous fill takes no longer stalls it.
 
 ## Bring-up
 

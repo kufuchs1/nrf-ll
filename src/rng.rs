@@ -18,14 +18,19 @@ trait Backend: Sync {
     fn arm(&self);
     /// Disables the data-ready interrupt without consuming a byte.
     fn disarm(&self);
+    /// Whether a byte is ready, without consuming it.
+    fn ready(&self) -> bool;
     /// Starts entropy collection with bias correction.
     fn start(&self);
     /// Stops collection after the final owner finishes.
     fn stop(&self);
     /// Consumes one ready byte without waiting.
     fn try_read(&self) -> Option<u8>;
-    /// Sleeps in the timing-critical synchronous context.
-    fn wait(&self);
+    /// Sleeps in the timing-critical synchronous context until `ready`
+    /// holds, checking it on each wake.
+    fn wait<Ready>(&self, ready: Ready)
+    where
+        Ready: FnMut() -> bool;
 }
 
 /// Serializes async consumers and register transactions, not radio preemption.
@@ -54,6 +59,11 @@ impl<Peripheral: Backend> Generator<Peripheral> {
     }
 
     /// Collects bytes without yielding inside a radio event.
+    ///
+    /// The data-ready interrupt is armed again before every sleep: a
+    /// preempting async consumer, woken by the interrupt that also ends this
+    /// sleep, may take the byte and leave the interrupt disarmed, and the
+    /// next byte would then wake nothing.
     fn fill(&self, bytes: &mut [u8]) {
         if bytes.is_empty() {
             return;
@@ -65,7 +75,7 @@ impl<Peripheral: Backend> Generator<Peripheral> {
                     *byte = value;
                     break;
                 }
-                self.peripheral.wait();
+                self.peripheral.wait(|| self.ready_or_arm());
             }
         }
     }
@@ -97,6 +107,18 @@ impl<Peripheral: Backend> Generator<Peripheral> {
         Self { asynchronous: AsyncMutex::new(()), peripheral, ready: AtomicWaker::new(), users: Mutex::new(0) }
     }
 
+    /// Whether a byte is ready; arms the data-ready interrupt if not, so the
+    /// next byte wakes the sleep that follows.
+    fn ready_or_arm(&self) -> bool {
+        self.users.lock(|_| {
+            let ready = self.peripheral.ready();
+            if !ready {
+                self.peripheral.arm();
+            }
+            ready
+        })
+    }
+
     /// Atomically samples or arms the level-triggered data-ready interrupt.
     fn try_read(&self) -> Option<u8> {
         self.users.lock(|_| {
@@ -117,6 +139,8 @@ impl Backend for Hardware {
 
     fn disarm(&self) { REGS.intenclr().write(|w| w.set_valrdy(true)); }
 
+    fn ready(&self) -> bool { REGS.events_valrdy().read() != 0 }
+
     fn start(&self) {
         REGS.config().write(|w| w.set_dercen(true));
         REGS.events_valrdy().write_value(0);
@@ -129,7 +153,7 @@ impl Backend for Hardware {
     }
 
     fn try_read(&self) -> Option<u8> {
-        if REGS.events_valrdy().read() == 0 {
+        if !self.ready() {
             return None;
         }
         let value = REGS.value().read().value();
@@ -137,7 +161,12 @@ impl Backend for Hardware {
         Some(value)
     }
 
-    fn wait(&self) { sleep::until(|| REGS.events_valrdy().read() != 0); }
+    fn wait<Ready>(&self, ready: Ready)
+    where
+        Ready: FnMut() -> bool,
+    {
+        sleep::until(ready);
+    }
 }
 
 /// A borrow that keeps the peripheral running, including across `.await`.
@@ -184,19 +213,28 @@ mod tests {
     };
 
     struct Mock {
-        armed:  AtomicBool,
-        starts: AtomicUsize,
-        stops:  AtomicUsize,
-        value:  Mutex<CriticalSectionRawMutex, Option<u8>>,
-        /// How often a synchronous fill waited for a byte, which the tests
-        /// always have ready. A wait supplies a zero so that the fill ends.
-        waits:  AtomicUsize,
+        armed:     AtomicBool,
+        /// How many of the bytes that end a sleep a preempting async
+        /// consumer takes, disarming the interrupt as its handler does.
+        preempted: AtomicUsize,
+        starts:    AtomicUsize,
+        stops:     AtomicUsize,
+        /// Sleeps begun with the data-ready interrupt disarmed, which no
+        /// byte would end on the chip.
+        unarmed:   AtomicUsize,
+        value:     Mutex<CriticalSectionRawMutex, Option<u8>>,
+        /// How often a synchronous fill slept for a byte. A sleep ends with
+        /// a zero so that the fill ends, unless a preempting consumer takes
+        /// it.
+        waits:     AtomicUsize,
     }
 
     impl Backend for Mock {
         fn arm(&self) { self.armed.store(true, Ordering::Relaxed); }
 
         fn disarm(&self) { self.armed.store(false, Ordering::Relaxed); }
+
+        fn ready(&self) -> bool { self.value.lock(|value| value.is_some()) }
 
         fn start(&self) { self.starts.fetch_add(1, Ordering::Relaxed); }
 
@@ -207,20 +245,50 @@ mod tests {
 
         fn try_read(&self) -> Option<u8> { self.value.lock(Option::take) }
 
-        fn wait(&self) {
-            self.waits.fetch_add(1, Ordering::Relaxed);
-            self.value.lock(|value| *value = Some(0));
+        fn wait<Ready>(&self, mut ready: Ready)
+        where
+            Ready: FnMut() -> bool,
+        {
+            while !ready() {
+                self.waits.fetch_add(1, Ordering::Relaxed);
+                if !self.armed.load(Ordering::Relaxed) {
+                    self.unarmed.fetch_add(1, Ordering::Relaxed);
+                }
+                let preempted = self.preempted.load(Ordering::Relaxed);
+                if preempted == 0 {
+                    self.value.lock(|value| *value = Some(0));
+                } else {
+                    self.preempted.store(preempted.strict_sub(1), Ordering::Relaxed);
+                    self.disarm();
+                }
+            }
         }
     }
 
     fn generator() -> Generator<Mock> {
         Generator::new(Mock {
-            armed:  AtomicBool::new(false),
-            starts: AtomicUsize::new(0),
-            stops:  AtomicUsize::new(0),
-            value:  Mutex::new(None),
-            waits:  AtomicUsize::new(0),
+            armed:     AtomicBool::new(false),
+            preempted: AtomicUsize::new(0),
+            starts:    AtomicUsize::new(0),
+            stops:     AtomicUsize::new(0),
+            unarmed:   AtomicUsize::new(0),
+            value:     Mutex::new(None),
+            waits:     AtomicUsize::new(0),
         })
+    }
+
+    /// A synchronous fill whose byte a preempting async consumer takes, which
+    /// disarms the data-ready interrupt as its handler does, arms it again
+    /// before it sleeps on, so the next byte still wakes it.
+    #[test]
+    fn a_synchronous_fill_arms_again_after_a_preempting_consumer() {
+        let rng = generator();
+        rng.peripheral.preempted.store(2, Ordering::Relaxed);
+        let mut bytes = [0xFF; 2];
+        rng.fill(&mut bytes);
+        assert_eq!(bytes, [0; 2]);
+        assert_eq!(rng.peripheral.waits.load(Ordering::Relaxed), 4);
+        assert_eq!(rng.peripheral.unarmed.load(Ordering::Relaxed), 0);
     }
 
     #[test]
