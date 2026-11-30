@@ -42,11 +42,28 @@ embedded-io = "0.7"
 
 [dev-dependencies]
 aes = { git = "https://github.com/RustCrypto/block-ciphers", branch = "master" }
-embassy-nrf = { git = "https://github.com/embassy-rs/embassy", branch = "main", features = ["time", "time-driver-rtc1", "unstable-pac"] }
 embassy-time = { git = "https://github.com/embassy-rs/embassy", branch = "main", features = ["tick-hz-32_768"] }
 
+# The tests run on the host: critical sections with std, a time driver on the
+# host's clock (src/test_time.rs), and TrouBLE's main with software crypto on
+# the HCI transport (src/hci/trouble_tests.rs).
 [target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
 critical-section = { git = "https://github.com/rust-embedded/critical-section", branch = "main", features = ["std"] }
+embassy-crypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c" }
+embassy-crypto-rustcrypto = { git = "https://github.com/embassy-rs/embassy.git", rev = "bd35bd7a7d19147c8bcae9c2eda99b25e597294c", features = [
+    "embassy-crypto-aes128-ecb",
+    "embassy-crypto-aes128-cmac",
+    "embassy-crypto-p256-ecdh",
+] }
+embassy-time-driver = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
+embedded-io-async = "0.7"
+trouble-host = { git = "https://github.com/embassy-rs/trouble", branch = "main", default-features = false, features = [
+    "default-packet-pool",
+    "extended-advertising",
+    "gatt",
+    "peripheral",
+    "security",
+] }
 
 [workspace]
 exclude = ["examples"]
@@ -64,7 +81,6 @@ embassy-nrf = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
 embassy-sync = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
 embassy-time = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
 embassy-time-driver = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
-embassy-time-queue-utils = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
 mutex-traits = { git = "https://github.com/tosc-rs/scoped-mutex", branch = "main" }
 cipher = { git = "https://github.com/RustCrypto/traits", branch = "master" }
 crypto-common = { git = "https://github.com/RustCrypto/traits", branch = "master" }

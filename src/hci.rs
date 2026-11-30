@@ -34,11 +34,22 @@
 //! Encryption Key Refresh Complete exactly between the data received before
 //! the encryption (re)started and the data received under its key. It tells
 //! the two apart by the key generation the link layer stamps on each
-//! fragment ([`crate::link::AclIn::key`]). A host that checks the security
-//! of what it receives against the encryption state these events report,
-//! as `TrouBLE`'s ATT server does, can therefore never take a write that
-//! came in unencrypted, or under a key it has not yet authenticated, for one
-//! under the new key.
+//! fragment ([`crate::link::AclIn::key`]). A host that checks each request
+//! against the encryption state these events reported when it read the
+//! request can therefore never take a write that came in unencrypted, or
+//! under a key it has not yet authenticated, for one under the new key.
+//!
+//! `TrouBLE` does not check at that point: its receiver queues an ATT
+//! request as it is and takes the Encryption Change at once (`host.rs`
+//! `handle_acl`), and its attribute server checks the request against the
+//! link's state when the application handles it (`attribute_server.rs`
+//! `can_read`, `can_write`). A request the central sent before the
+//! encryption started, still waiting for the application when the
+//! encryption event came, is then served as an encrypted one, whatever the
+//! order of the transport; the test `trouble_tests` shows it. Requests sent
+//! during the procedure cannot be affected: from the central's `LL_ENC_REQ`
+//! until the encryption started, the link layer ends a link whose central
+//! sends data (Core, Vol 6, Part B, 5.1.3.1; `crate::connection`).
 //!
 //! Keys pass through as the link API takes them: the long term key of LE
 //! Long Term Key Request Reply goes to the link layer, which overwrites it
@@ -74,6 +85,12 @@ mod drivers;
 /// The events in their wire form.
 mod event;
 #[cfg(test)] mod tests;
+/// The transport under the real `TrouBLE` host. Its security manager draws
+/// on embassy-crypto's random number driver, which the tests register in
+/// software, without the feature `embassy-crypto` only: with it the driver
+/// is the RNG peripheral, which the host the tests run on does not have.
+#[cfg(test)]
+mod trouble_tests;
 
 use crate::{
     advertiser::DATA_MAX,

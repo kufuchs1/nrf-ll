@@ -111,6 +111,9 @@ mod sleep;
 /// Software AES-128 in place of the ECB, for the tests.
 #[cfg(test)]
 mod test_aes;
+/// The host's clock in place of the RTC, for the tests.
+#[cfg(test)]
+mod test_time;
 
 /// The PPI channels of the link layer on the nRF52 chips: those of the clock,
 /// the turnaround and the CCM.

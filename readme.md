@@ -20,8 +20,12 @@ Be clear about what has run where:
   LE 2M, pairing and reconnection with encryption) and on the nRF51. The code here is that link layer with the fixes
   listed under [Changes from nrf-ble](#changes-from-nrf-ble), which have not run on a board yet.
 - **Host tests only:** the HCI transport and TrouBLE on top of it. The transport is tested command by command and
-  event by event with `bt-hci`'s own types, and a complete TrouBLE peripheral with LE Secure Connections builds and
-  links against it ([`examples/trouble-peripheral`](examples/trouble-peripheral)). It has not run on a board yet.
+  event by event with `bt-hci`'s own types, and with TrouBLE's `main` itself on top
+  ([`src/hci/trouble_tests.rs`](src/hci/trouble_tests.rs)): its initialisation, advertising, two links with ATT
+  requests and responses in fragments, a key request refused without a bond and answered with one, the encryption
+  and a key refresh, connection parameters, RSSI, PHY and data length, and both ways of disconnecting, with the link
+  layer's side played by the test. A complete TrouBLE peripheral with LE Secure Connections builds and links against
+  it ([`examples/trouble-peripheral`](examples/trouble-peripheral)). It has not run on a board yet.
 - **Builds and host tests, never on a chip:** the nRF52833, and LE Coded on it (the feature `coded-phy`).
 
 The first things to watch on a board are listed under [Bring-up](#bring-up).
@@ -162,9 +166,13 @@ The link layer's security does not depend on the host, and the transport keeps i
 - **Order of data and encryption.** The link layer stamps every received fragment with the key generation it was
   decrypted under: 0 for none, 1 for the key of the first encryption start, one more for each key refresh. The
   transport puts Encryption Change and Encryption Key Refresh Complete exactly between the data received before the
-  (new) key and the data received under it. A host that checks permissions against the encryption state, as TrouBLE's
-  ATT server does, can never take a write that arrived unencrypted, or under a key it has not yet seen confirmed, for
-  one under the new key. Data under a key whose event never came, because the link ended first, is dropped.
+  (new) key and the data received under it. A host that checks each request against the encryption state at the point
+  it read the request can never take a write that arrived unencrypted, or under a key it has not yet seen confirmed,
+  for one under the new key. Data under a key whose event never came, because the link ended first, is dropped.
+  TrouBLE checks later: its ATT server checks a request against the link's state when the application handles it, so
+  a request the central sent before it started the encryption, still waiting for the application when the
+  Encryption Change came, is served as an encrypted one (the HCI test `trouble_tests` shows it). The central cannot
+  send data during the procedure itself (next point).
 - **The encryption procedure.** From the central's `LL_ENC_REQ` or `LL_PAUSE_ENC_REQ` until the procedure finished,
   the central may send only the procedure's next PDU or `LL_TERMINATE_IND` (Core, Vol 6, Part B, 5.1.3). Anything
   else ends the link with MIC Failure (0x3D), as the specification asks and Zephyr does; data is never acknowledged.
