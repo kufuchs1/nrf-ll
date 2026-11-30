@@ -179,7 +179,7 @@ const LINK_PPI_GROUPS: [usize; 2] = [clock::PPI_GROUP_CALIBRATE, clock::PPI_GROU
 /// `CHENSET` and `CHENCLR` only, as writing `CHEN` would switch these too.
 /// A firmware that uses PPI checks its channels against this mask at
 /// compile time, for example with
-/// `const _: () = assert!(nrf_ble::PPI_CHANNELS & MY_CHANNELS == 0);`.
+/// `const _: () = assert!(nrf_ll::PPI_CHANNELS & MY_CHANNELS == 0);`.
 ///
 /// The link layer owns the Embassy tokens of the channels that have one
 /// ([`clock::Ppi`], [`clock::CalibrationPpi`] and on the nRF52 chips

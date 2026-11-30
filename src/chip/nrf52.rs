@@ -234,7 +234,7 @@ pub fn fast_ramp_up() {
 pub fn fast_ramp_up_on() -> bool { RADIO.modecnf0().read().ru() == Ru::Fast }
 
 /// Logs, once at boot, the commit of the link layer the firmware was built
-/// with (`NRF_BLE_COMMIT`, which the build script takes from git), the
+/// with (`NRF_LL_COMMIT`, which the build script takes from git), the
 /// chip's part, variant and package from FICR, and the registers of the
 /// chip built for that the hardware logs are read against
 /// ([`variant::log_registers`]).
@@ -242,8 +242,8 @@ pub fn fast_ramp_up_on() -> bool { RADIO.modecnf0().read().ru() == Ru::Fast }
 pub fn log_identity() {
     let info = FICR.info();
     info!(
-        "nrf-ble {=str}: part {=u32:x}, variant {=u32:#010x}, package {=u32:#x}",
-        env!("NRF_BLE_COMMIT"),
+        "nrf-ll {=str}: part {=u32:x}, variant {=u32:#010x}, package {=u32:#x}",
+        env!("NRF_LL_COMMIT"),
         info.part().read().0,
         info.variant().read().0,
         info.package().read().0

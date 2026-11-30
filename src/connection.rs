@@ -233,7 +233,7 @@ const UNIT_10MS_US: u32 = 10_000;
 const UNIT_1250_US: u32 = 1250;
 /// Version exchange payload: Bluetooth 5.2, the first with LE power
 /// control, no company, subversion 0.
-const VERSION: [u8; 5] = [0x0B, 0xFF, 0xFF, 0x00, 0x00];
+pub(crate) const VERSION: [u8; 5] = [0x0B, 0xFF, 0xFF, 0x00, 0x00];
 /// Fixed part of the window widening in microseconds.
 const WIDENING_FIXED_US: Micros = Micros(16);
 /// Interframe space.
@@ -823,6 +823,12 @@ pub struct Connection {
     encryption:             Encryption,
     /// Security notification retained until the host event queue has room.
     encryption_change:      Option<(u8, bool)>,
+    /// Encryption starts the link completed, a first start and each key
+    /// refresh: the key generation that received data is stamped with
+    /// ([`crate::link::AclIn::key`]), so that a host can tell data received
+    /// under an earlier key, or none, from data under the key an
+    /// encryption event announces.
+    key_generation:         u32 = 0,
     /// Deadline for accepting the first packet of a new connection.
     establishment_deadline: Option<At>,
     /// Air time of another exchange after an answer, at the current
@@ -2113,6 +2119,9 @@ impl Connection {
                 self.payload_timer = Some((self.last_valid, false));
                 self.enqueue(Llid::Control, &[OP_START_ENC_RSP]);
                 self.encryption_change = Some((0, true));
+                // Data the central sends from now on is under the new key:
+                // a control PDU closes the event, so none comes before this.
+                self.key_generation = self.key_generation.wrapping_add(1);
                 info!("link encrypted");
             },
             OP_PAUSE_ENC_REQ => {
@@ -3475,7 +3484,9 @@ impl Connection {
             // the event, so no data follows one that waits. `receive` made
             // sure of the room.
             let kind = if header & LLID_MASK == Llid::Start.bits() { Llid::Start } else { Llid::Continuation };
-            _ = shared.push_acl_in(kind, payload, encrypted);
+            // Encrypted data is never stamped as plain, whatever the count.
+            let key = if encrypted { self.key_generation.max(1) } else { 0 };
+            _ = shared.push_acl_in(kind, payload, key);
         }
     }
 

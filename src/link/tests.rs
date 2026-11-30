@@ -75,7 +75,7 @@ fn reset_waits_for_radio_shutdown_and_clears_old_queues() {
     let shared = Shared::new();
     connect(&shared);
     assert!(shared.try_push_event(Event::PayloadTimeout));
-    assert!(shared.push_acl_in(Llid::Start, &[1], false));
+    assert!(shared.push_acl_in(Llid::Start, &[1], 0));
     let link = Link::new(&shared);
     let mut reset = pin!(link.reset());
     let mut context = Context::from_waker(Waker::noop());
@@ -551,7 +551,7 @@ fn disconnect_drops_outgoing_data_and_requests_but_keeps_received_data() {
     let shared = Shared::new();
     let link = Link::new(&shared);
     let epoch = connect(&shared);
-    assert!(shared.push_acl_in(Llid::Start, &[1, 2, 3], true));
+    assert!(shared.push_acl_in(Llid::Start, &[1, 2, 3], 1));
     assert_ok!(link.try_send(epoch, true, &[0]));
     assert!(shared.request_ltk([0; 8], [0; 2]));
     assert_eq!(shared.take_event(), Some(Event::LtkRequest { ediv: 0, rand: [0; 8] }));
@@ -577,7 +577,7 @@ fn disconnect_drops_outgoing_data_and_requests_but_keeps_received_data() {
     assert!(shared.take_data_length().is_none());
     assert_eq!(shared.state.lock(|state| state.payload_timeout), DEFAULT_PAYLOAD_TIMEOUT);
     // A reset drops it.
-    assert!(shared.push_acl_in(Llid::Start, &[1], false));
+    assert!(shared.push_acl_in(Llid::Start, &[1], 0));
     shared.complete_reset();
     assert!(link.try_next(&mut acl).is_none());
 }
@@ -821,7 +821,7 @@ fn next_returns_events_before_fragments_and_marks_the_fragment_read() {
     let shared = Shared::new();
     let link = Link::new(&shared);
     let epoch = connect(&shared);
-    assert!(shared.push_acl_in(Llid::Start, &[1], false));
+    assert!(shared.push_acl_in(Llid::Start, &[1], 0));
     assert!(shared.try_push_event(Event::Connected(epoch)));
     let mut acl = AclIn::EMPTY;
     assert!(matches!(run!(link.next(&mut acl)), Rx::Event(Event::Connected(connected)) if connected == epoch));

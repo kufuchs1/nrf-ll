@@ -1,0 +1,897 @@
+//! The HCI commands the controller serves, each mapped onto the link API.
+
+use super::{
+    DISALLOWED,
+    Data,
+    Hci,
+    INVALID_PARAMETERS,
+    SUCCESS,
+    UNKNOWN_COMMAND,
+    UNSUPPORTED,
+    event::{self, Packet},
+    status,
+};
+use crate::{
+    advertiser::{Kind, privacy::RESOLVING_LIST_SIZE},
+    connection::{FEATURES, VERSION},
+    crypto,
+    link::{ACCEPT_LIST_SIZE, ACL_MAX, ACL_OUT_BUFFERS, AdvParams, LENGTH_MAX, ParamRange},
+    pdu::{IdentityAddress, Peer},
+    rng,
+};
+#[cfg(feature = "extended-advertising")]
+use crate::{advertiser::DATA_MAX, radio::Phy};
+#[cfg(feature = "extended-advertising")]
+use super::MEMORY_FULL;
+
+/// Disconnect.
+const DISCONNECT: u16 = 0x0406;
+/// Read Remote Version Information.
+const READ_REMOTE_VERSION: u16 = 0x041D;
+/// Set Event Mask.
+const SET_EVENT_MASK: u16 = 0x0C01;
+/// Reset.
+const RESET: u16 = 0x0C03;
+/// Set Controller To Host Flow Control.
+const SET_FLOW_CONTROL: u16 = 0x0C31;
+/// Host Buffer Size.
+const HOST_BUFFER_SIZE: u16 = 0x0C33;
+/// Host Number Of Completed Packets.
+const HOST_COMPLETED_PACKETS: u16 = 0x0C35;
+/// Set Event Mask Page 2.
+const SET_EVENT_MASK_2: u16 = 0x0C63;
+/// Read Authenticated Payload Timeout.
+const READ_PAYLOAD_TIMEOUT: u16 = 0x0C7B;
+/// Write Authenticated Payload Timeout.
+const WRITE_PAYLOAD_TIMEOUT: u16 = 0x0C7C;
+/// Read Local Version Information.
+const READ_LOCAL_VERSION: u16 = 0x1001;
+/// Read Local Supported Commands.
+const READ_LOCAL_COMMANDS: u16 = 0x1002;
+/// Read Local Supported Features.
+const READ_LOCAL_FEATURES: u16 = 0x1003;
+/// Read `BD_ADDR`.
+const READ_BD_ADDR: u16 = 0x1009;
+/// Read RSSI.
+const READ_RSSI: u16 = 0x1405;
+/// LE Set Event Mask.
+const LE_SET_EVENT_MASK: u16 = 0x2001;
+/// LE Read Buffer Size (v1).
+const LE_READ_BUFFER_SIZE: u16 = 0x2002;
+/// LE Read Local Supported Features Page 0.
+const LE_READ_LOCAL_FEATURES: u16 = 0x2003;
+/// LE Set Random Address.
+const LE_SET_RANDOM_ADDRESS: u16 = 0x2005;
+/// LE Set Advertising Parameters.
+#[cfg(not(feature = "extended-advertising"))]
+const LE_SET_ADV_PARAMS: u16 = 0x2006;
+/// LE Read Advertising Physical Channel Tx Power.
+#[cfg(not(feature = "extended-advertising"))]
+const LE_READ_ADV_TX_POWER: u16 = 0x2007;
+/// LE Set Advertising Data.
+#[cfg(not(feature = "extended-advertising"))]
+const LE_SET_ADV_DATA: u16 = 0x2008;
+/// LE Set Scan Response Data.
+#[cfg(not(feature = "extended-advertising"))]
+const LE_SET_SCAN_DATA: u16 = 0x2009;
+/// LE Set Advertising Enable.
+#[cfg(not(feature = "extended-advertising"))]
+const LE_SET_ADV_ENABLE: u16 = 0x200A;
+/// LE Read Filter Accept List Size.
+const LE_READ_ACCEPT_LIST_SIZE: u16 = 0x200F;
+/// LE Clear Filter Accept List.
+const LE_CLEAR_ACCEPT_LIST: u16 = 0x2010;
+/// LE Add Device To Filter Accept List.
+const LE_ADD_ACCEPT_LIST: u16 = 0x2011;
+/// LE Remove Device From Filter Accept List.
+const LE_REMOVE_ACCEPT_LIST: u16 = 0x2012;
+/// LE Connection Update.
+const LE_CONNECTION_UPDATE: u16 = 0x2013;
+/// LE Read Remote Features Page 0.
+const LE_READ_REMOTE_FEATURES: u16 = 0x2016;
+/// LE Encrypt.
+const LE_ENCRYPT: u16 = 0x2017;
+/// LE Rand.
+const LE_RAND: u16 = 0x2018;
+/// LE Enable Encryption, which only a central sends.
+const LE_ENABLE_ENCRYPTION: u16 = 0x2019;
+/// LE Long Term Key Request Reply.
+const LE_LTK_REPLY: u16 = 0x201A;
+/// LE Long Term Key Request Negative Reply.
+const LE_LTK_NEGATIVE_REPLY: u16 = 0x201B;
+/// LE Remote Connection Parameter Request Reply.
+const LE_PARAMS_REPLY: u16 = 0x2020;
+/// LE Remote Connection Parameter Request Negative Reply.
+const LE_PARAMS_NEGATIVE_REPLY: u16 = 0x2021;
+/// LE Set Data Length.
+const LE_SET_DATA_LENGTH: u16 = 0x2022;
+/// LE Read Suggested Default Data Length.
+const LE_READ_SUGGESTED_LENGTH: u16 = 0x2023;
+/// LE Write Suggested Default Data Length.
+const LE_WRITE_SUGGESTED_LENGTH: u16 = 0x2024;
+/// LE Add Device To Resolving List.
+const LE_ADD_RESOLVING_LIST: u16 = 0x2027;
+/// LE Remove Device From Resolving List.
+const LE_REMOVE_RESOLVING_LIST: u16 = 0x2028;
+/// LE Clear Resolving List.
+const LE_CLEAR_RESOLVING_LIST: u16 = 0x2029;
+/// LE Read Resolving List Size.
+const LE_READ_RESOLVING_LIST_SIZE: u16 = 0x202A;
+/// LE Set Address Resolution Enable.
+const LE_SET_RESOLUTION: u16 = 0x202D;
+/// LE Set Resolvable Private Address Timeout.
+const LE_SET_RPA_TIMEOUT: u16 = 0x202E;
+/// LE Read Maximum Data Length.
+const LE_READ_MAX_LENGTH: u16 = 0x202F;
+/// LE Read PHY.
+const LE_READ_PHY: u16 = 0x2030;
+/// LE Set Default PHY.
+const LE_SET_DEFAULT_PHY: u16 = 0x2031;
+/// LE Set PHY.
+const LE_SET_PHY: u16 = 0x2032;
+/// LE Set Advertising Set Random Address.
+#[cfg(feature = "extended-advertising")]
+const LE_SET_SET_ADDRESS: u16 = 0x2035;
+/// LE Set Extended Advertising Parameters (v1).
+#[cfg(feature = "extended-advertising")]
+const LE_SET_EXT_ADV_PARAMS: u16 = 0x2036;
+/// LE Set Extended Advertising Data.
+#[cfg(feature = "extended-advertising")]
+const LE_SET_EXT_ADV_DATA: u16 = 0x2037;
+/// LE Set Extended Scan Response Data.
+#[cfg(feature = "extended-advertising")]
+const LE_SET_EXT_SCAN_DATA: u16 = 0x2038;
+/// LE Set Extended Advertising Enable.
+#[cfg(feature = "extended-advertising")]
+const LE_SET_EXT_ADV_ENABLE: u16 = 0x2039;
+/// LE Read Maximum Advertising Data Length.
+#[cfg(feature = "extended-advertising")]
+const LE_READ_MAX_ADV_LENGTH: u16 = 0x203A;
+/// LE Read Number of Supported Advertising Sets.
+#[cfg(feature = "extended-advertising")]
+const LE_READ_SETS: u16 = 0x203B;
+/// LE Remove Advertising Set.
+#[cfg(feature = "extended-advertising")]
+const LE_REMOVE_SET: u16 = 0x203C;
+/// LE Clear Advertising Sets.
+#[cfg(feature = "extended-advertising")]
+const LE_CLEAR_SETS: u16 = 0x203D;
+/// LE Set Privacy Mode.
+const LE_SET_PRIVACY_MODE: u16 = 0x204E;
+/// LE Read Buffer Size (v2), with the isochronous buffers.
+const LE_READ_BUFFER_SIZE_2: u16 = 0x2060;
+
+/// Status: Unknown Advertising Identifier.
+#[cfg(feature = "extended-advertising")]
+const UNKNOWN_SET: u8 = 0x42;
+/// The LMP features of an LE only controller: BR/EDR Not Supported (bit 37)
+/// and LE Supported (Controller) (bit 38).
+const LMP_FEATURES: [u8; 8] = [0, 0, 0, 0, 0x60, 0, 0, 0];
+/// HCI and LMP subversion.
+const SUBVERSION: [u8; 2] = [0, 0];
+/// Own address type: random.
+const OWN_RANDOM: u8 = 0x01;
+/// Own address type: resolvable private address, falling back to the
+/// random address (0x03), or to the public one (0x02), which the controller
+/// does not have and so treats as 0x03.
+const OWN_PRIVATE: [u8; 2] = [0x02, 0x03];
+
+/// The supported commands: (octet, bit) of each in Read Local Supported
+/// Commands (Core, Vol 4, Part E, 6.27), in the order of the table.
+const COMMANDS: &[(usize, u8)] = &[
+    (0, 5),  // Disconnect
+    (2, 7),  // Read Remote Version Information
+    (5, 6),  // Set Event Mask
+    (5, 7),  // Reset
+    (10, 5), // Set Controller To Host Flow Control
+    (10, 6), // Host Buffer Size
+    (10, 7), // Host Number Of Completed Packets
+    (14, 3), // Read Local Version Information
+    (14, 5), // Read Local Supported Features
+    (15, 1), // Read BD_ADDR
+    (15, 5), // Read RSSI
+    (22, 2), // Set Event Mask Page 2
+    (25, 0), // LE Set Event Mask
+    (25, 1), // LE Read Buffer Size
+    (25, 2), // LE Read Local Supported Features
+    (25, 4), // LE Set Random Address
+    (26, 6), // LE Read Filter Accept List Size
+    (26, 7), // LE Clear Filter Accept List
+    (27, 0), // LE Add Device To Filter Accept List
+    (27, 1), // LE Remove Device From Filter Accept List
+    (27, 2), // LE Connection Update
+    (27, 5), // LE Read Remote Features
+    (27, 6), // LE Encrypt
+    (27, 7), // LE Rand
+    (28, 1), // LE Long Term Key Request Reply
+    (28, 2), // LE Long Term Key Request Negative Reply
+    (32, 4), // Read Authenticated Payload Timeout
+    (32, 5), // Write Authenticated Payload Timeout
+    (33, 4), // LE Remote Connection Parameter Request Reply
+    (33, 5), // LE Remote Connection Parameter Request Negative Reply
+    (33, 6), // LE Set Data Length
+    (33, 7), // LE Read Suggested Default Data Length
+    (34, 0), // LE Write Suggested Default Data Length
+    (34, 3), // LE Add Device To Resolving List
+    (34, 4), // LE Remove Device From Resolving List
+    (34, 5), // LE Clear Resolving List
+    (34, 6), // LE Read Resolving List Size
+    (35, 1), // LE Set Address Resolution Enable
+    (35, 2), // LE Set Resolvable Private Address Timeout
+    (35, 3), // LE Read Maximum Data Length
+    (35, 4), // LE Read PHY
+    (35, 5), // LE Set Default PHY
+    (35, 6), // LE Set PHY
+    (39, 2), // LE Set Privacy Mode
+    (41, 5), // LE Read Buffer Size v2
+];
+/// The advertising commands of legacy advertising.
+#[cfg(not(feature = "extended-advertising"))]
+const ADV_COMMANDS: &[(usize, u8)] = &[
+    (25, 5), // LE Set Advertising Parameters
+    (25, 6), // LE Read Advertising Physical Channel Tx Power
+    (25, 7), // LE Set Advertising Data
+    (26, 0), // LE Set Scan Response Data
+    (26, 1), // LE Set Advertising Enable
+];
+/// The advertising commands of extended advertising.
+#[cfg(feature = "extended-advertising")]
+const ADV_COMMANDS: &[(usize, u8)] = &[
+    (36, 1), // LE Set Advertising Set Random Address
+    (36, 2), // LE Set Extended Advertising Parameters
+    (36, 3), // LE Set Extended Advertising Data
+    (36, 4), // LE Set Extended Scan Response Data
+    (36, 5), // LE Set Extended Advertising Enable
+    (36, 6), // LE Read Maximum Advertising Data Length
+    (36, 7), // LE Read Number of Supported Advertising Sets
+    (37, 0), // LE Remove Advertising Set
+    (37, 1), // LE Clear Advertising Sets
+];
+/// Read Local Supported Commands' bit field.
+const SUPPORTED_COMMANDS: [u8; 64] = supported_commands();
+
+/// The bit field of [`COMMANDS`] and [`ADV_COMMANDS`].
+const fn supported_commands() -> [u8; 64] {
+    let mut octets = [0; 64];
+    let mut lists: &[&[(usize, u8)]] = &[COMMANDS, ADV_COMMANDS];
+    while let Some((&list, more)) = lists.split_first() {
+        let mut rest = list;
+        while let Some((&(octet, bit), tail)) = rest.split_first() {
+            octets[octet] |= 1 << bit;
+            rest = tail;
+        }
+        lists = more;
+    }
+    octets
+}
+
+/// A command's parameters, read front to back. A command with fewer
+/// parameters than it needs is refused with Invalid HCI Command Parameters.
+struct Params<'params>(&'params [u8]);
+
+impl Params<'_> {
+    /// The next `N` octets.
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], u8> {
+        let (&array, rest) = self.0.split_first_chunk::<N>().ok_or(INVALID_PARAMETERS)?;
+        self.0 = rest;
+        Ok(array)
+    }
+
+    /// The next address with its type, public (0) or random (1).
+    fn peer(&mut self) -> Result<Peer, u8> {
+        let kind = self.u8()?;
+        let address = self.array::<6>()?;
+        if kind > 1 {
+            return Err(INVALID_PARAMETERS);
+        }
+        Ok(Peer::new(address, kind == 1))
+    }
+
+    /// The next octet.
+    fn u8(&mut self) -> Result<u8, u8> { self.array::<1>().map(|[octet]| octet) }
+
+    /// The next 16-bit value.
+    fn u16(&mut self) -> Result<u16, u8> { self.array::<2>().map(u16::from_le_bytes) }
+
+    /// The next 64-bit value.
+    fn u64(&mut self) -> Result<u64, u8> { self.array::<8>().map(u64::from_le_bytes) }
+}
+
+/// A Command Complete event with only the status.
+const fn done(opcode: u16, status: u8) -> Packet { event::command_complete(opcode, &[status]) }
+
+/// A Command Complete event with the status and the connection handle.
+const fn done_for(opcode: u16, status: u8, handle: u16) -> Packet {
+    let [low, high] = handle.to_le_bytes();
+    event::command_complete(opcode, &[status, low, high])
+}
+
+/// The event of a command that failed with `status`: Command Status for the
+/// commands that complete with an event of their own, Command Complete
+/// otherwise.
+const fn failed(opcode: u16, status: u8) -> Packet {
+    match opcode {
+        DISCONNECT
+        | READ_REMOTE_VERSION
+        | LE_CONNECTION_UPDATE
+        | LE_READ_REMOTE_FEATURES
+        | LE_SET_PHY
+        | LE_ENABLE_ENCRYPTION => event::command_status(opcode, status),
+        _ => done(opcode, status),
+    }
+}
+
+/// The status of a result of the link API.
+const fn status_of(result: Result<(), crate::link::Error>) -> u8 {
+    match result {
+        Ok(()) => SUCCESS,
+        Err(error) => status(error),
+    }
+}
+
+impl Hci<'_> {
+    /// Runs the command `opcode` with `params` and returns its Command
+    /// Complete or Command Status event; Host Number Of Completed Packets
+    /// has none.
+    pub(super) async fn command(&self, opcode: u16, params: &[u8]) -> Option<Packet> {
+        let mut reader = Params(params);
+        if opcode == RESET {
+            self.link.reset().await;
+            self.reset_state();
+            return Some(done(opcode, SUCCESS));
+        }
+        if opcode == HOST_COMPLETED_PACKETS {
+            return None;
+        }
+        Some(self.run(opcode, &mut reader).unwrap_or_else(|failure| failed(opcode, failure)))
+    }
+
+    /// Runs a command other than Reset and Host Number Of Completed Packets.
+    fn run(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
+        match opcode {
+            DISCONNECT => {
+                let epoch = self.epoch(params.u16()?)?;
+                let reason = params.u8()?;
+                Ok(event::command_status(opcode, status_of(self.link.disconnect(epoch, reason))))
+            },
+            READ_REMOTE_VERSION => {
+                let epoch = self.epoch(params.u16()?)?;
+                Ok(event::command_status(opcode, status_of(self.link.read_remote_version(epoch))))
+            },
+            SET_EVENT_MASK => {
+                let mask = params.u64()?;
+                self.state.lock(|state| state.masks.page1 = mask);
+                Ok(done(opcode, SUCCESS))
+            },
+            SET_EVENT_MASK_2 => {
+                let mask = params.u64()?;
+                self.state.lock(|state| state.masks.page2 = mask);
+                Ok(done(opcode, SUCCESS))
+            },
+            LE_SET_EVENT_MASK => {
+                let mask = params.u64()?;
+                self.state.lock(|state| state.masks.le = mask);
+                Ok(done(opcode, SUCCESS))
+            },
+            // No flow control towards the host: only off is accepted.
+            SET_FLOW_CONTROL => Ok(done(opcode, if params.u8()? == 0 { SUCCESS } else { UNSUPPORTED })),
+            HOST_BUFFER_SIZE => Ok(done(opcode, SUCCESS)),
+            READ_PAYLOAD_TIMEOUT => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let timeout = self.link.payload_timeout(epoch).map_err(status)?;
+                let ([low, high], [timeout_low, timeout_high]) = (handle.to_le_bytes(), timeout.to_le_bytes());
+                Ok(event::command_complete(opcode, &[SUCCESS, low, high, timeout_low, timeout_high]))
+            },
+            WRITE_PAYLOAD_TIMEOUT => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let timeout = params.u16()?;
+                Ok(done_for(opcode, status_of(self.link.set_payload_timeout(epoch, timeout)), handle))
+            },
+            READ_LOCAL_VERSION => {
+                let [version, company_low, company_high, ..] = VERSION;
+                let [sub_low, sub_high] = SUBVERSION;
+                Ok(event::command_complete(
+                    opcode,
+                    &[SUCCESS, version, sub_low, sub_high, version, company_low, company_high, sub_low, sub_high],
+                ))
+            },
+            READ_LOCAL_COMMANDS => {
+                let mut response = [0; 65];
+                if let Some((first, rest)) = response.split_first_mut() {
+                    *first = SUCCESS;
+                    rest.copy_from_slice(&SUPPORTED_COMMANDS);
+                }
+                Ok(event::command_complete(opcode, &response))
+            },
+            READ_LOCAL_FEATURES => Ok(with_status(opcode, &LMP_FEATURES)),
+            // No public address.
+            READ_BD_ADDR => Ok(with_status(opcode, &[0; 6])),
+            READ_RSSI => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let [low, high] = handle.to_le_bytes();
+                let rssi = self.link.rssi(epoch).unwrap_or(127);
+                Ok(event::command_complete(opcode, &[SUCCESS, low, high, rssi.cast_unsigned()]))
+            },
+            LE_READ_BUFFER_SIZE | LE_READ_BUFFER_SIZE_2 => {
+                let [low, high] = ACL_MAX.saturating_cast::<u16>().to_le_bytes();
+                let count: u8 = ACL_OUT_BUFFERS.saturating_cast();
+                if opcode == LE_READ_BUFFER_SIZE {
+                    Ok(event::command_complete(opcode, &[SUCCESS, low, high, count]))
+                } else {
+                    // No isochronous buffers.
+                    Ok(event::command_complete(opcode, &[SUCCESS, low, high, count, 0, 0, 0]))
+                }
+            },
+            LE_READ_LOCAL_FEATURES => Ok(with_status(opcode, &FEATURES)),
+            LE_SET_RANDOM_ADDRESS => {
+                let address = params.array::<6>()?;
+                Ok(done(opcode, status_of(self.link.set_identity(address))))
+            },
+            LE_READ_ACCEPT_LIST_SIZE => Ok(with_status(opcode, &[ACCEPT_LIST_SIZE.saturating_cast()])),
+            LE_CLEAR_ACCEPT_LIST => Ok(done(opcode, status_of(self.link.accept_list_clear()))),
+            LE_ADD_ACCEPT_LIST => {
+                let peer = params.peer()?;
+                Ok(done(opcode, status_of(self.link.accept_list_add(peer))))
+            },
+            LE_REMOVE_ACCEPT_LIST => {
+                let peer = params.peer()?;
+                Ok(done(opcode, status_of(self.link.accept_list_remove(peer))))
+            },
+            LE_CONNECTION_UPDATE => {
+                let epoch = self.epoch(params.u16()?)?;
+                let range = range(params)?;
+                Ok(event::command_status(opcode, status_of(self.link.request_params(epoch, range))))
+            },
+            LE_READ_REMOTE_FEATURES => {
+                let epoch = self.epoch(params.u16()?)?;
+                Ok(event::command_status(opcode, status_of(self.link.read_remote_features(epoch))))
+            },
+            LE_ENCRYPT => Ok(encrypt(opcode, params)?),
+            LE_RAND => {
+                let mut random = [0; 8];
+                rng::fill(&mut random);
+                Ok(with_status(opcode, &random))
+            },
+            // Only a central starts the encryption.
+            LE_ENABLE_ENCRYPTION => Err(DISALLOWED),
+            LE_LTK_REPLY => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let mut key = params.array::<16>()?;
+                let result = self.link.ltk_reply(epoch, Some(key));
+                crypto::wipe(&mut key);
+                Ok(done_for(opcode, status_of(result), handle))
+            },
+            LE_LTK_NEGATIVE_REPLY => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                Ok(done_for(opcode, status_of(self.link.ltk_reply(epoch, None)), handle))
+            },
+            LE_PARAMS_REPLY => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let range = range(params)?;
+                Ok(done_for(opcode, status_of(self.link.reply_params(epoch, Ok(range))), handle))
+            },
+            LE_PARAMS_NEGATIVE_REPLY => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let reason = params.u8()?;
+                Ok(done_for(opcode, status_of(self.link.reply_params(epoch, Err(reason))), handle))
+            },
+            LE_SET_DATA_LENGTH => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let (octets, time) = (params.u16()?, params.u16()?);
+                Ok(done_for(opcode, status_of(self.link.set_data_length(epoch, octets, time)), handle))
+            },
+            LE_READ_SUGGESTED_LENGTH => {
+                let [octets, time] = self.link.suggested_length();
+                let ([octets_low, octets_high], [time_low, time_high]) = (octets.to_le_bytes(), time.to_le_bytes());
+                Ok(event::command_complete(opcode, &[SUCCESS, octets_low, octets_high, time_low, time_high]))
+            },
+            LE_WRITE_SUGGESTED_LENGTH => {
+                let (octets, time) = (params.u16()?, params.u16()?);
+                Ok(done(opcode, status_of(self.link.set_suggested_length(octets, time))))
+            },
+            LE_READ_MAX_LENGTH => {
+                let [octets, time] = LENGTH_MAX;
+                let ([octets_low, octets_high], [time_low, time_high]) = (octets.to_le_bytes(), time.to_le_bytes());
+                Ok(event::command_complete(
+                    opcode,
+                    &[SUCCESS, octets_low, octets_high, time_low, time_high, octets_low, octets_high, time_low, time_high],
+                ))
+            },
+            LE_ADD_RESOLVING_LIST => {
+                let identity = IdentityAddress::new(params.peer()?).ok_or(INVALID_PARAMETERS)?;
+                let mut peer_irk = params.array::<16>()?;
+                let mut local_irk = params.array::<16>()?;
+                let result = self.link.add_peer(identity.peer(), peer_irk, local_irk);
+                crypto::wipe(&mut peer_irk);
+                crypto::wipe(&mut local_irk);
+                Ok(done(opcode, status_of(result)))
+            },
+            LE_REMOVE_RESOLVING_LIST => {
+                let peer = params.peer()?;
+                Ok(done(opcode, status_of(self.link.remove_peer(peer))))
+            },
+            LE_CLEAR_RESOLVING_LIST => Ok(done(opcode, status_of(self.link.clear_peers()))),
+            LE_READ_RESOLVING_LIST_SIZE => Ok(with_status(opcode, &[RESOLVING_LIST_SIZE.saturating_cast()])),
+            LE_SET_RESOLUTION => {
+                let enable = params.u8()?;
+                if enable > 1 {
+                    return Err(INVALID_PARAMETERS);
+                }
+                Ok(done(opcode, status_of(self.link.set_address_resolution(enable == 1))))
+            },
+            LE_SET_RPA_TIMEOUT => {
+                let seconds = params.u16()?;
+                Ok(done(opcode, status_of(self.link.set_rpa_timeout(seconds))))
+            },
+            LE_SET_PRIVACY_MODE => {
+                let peer = params.peer()?;
+                let mode = params.u8()?;
+                if mode > 1 {
+                    return Err(INVALID_PARAMETERS);
+                }
+                // A peer the resolving list does not hold is an unknown
+                // identifier (Core, Vol 4, Part E, 7.8.77).
+                let result = self.link.set_privacy_mode(peer, mode == 1).map_err(|error| match error {
+                    crate::link::Error::Invalid => crate::link::Error::Gone,
+                    other => other,
+                });
+                Ok(done(opcode, status_of(result)))
+            },
+            LE_READ_PHY => {
+                let handle = params.u16()?;
+                let epoch = self.epoch(handle)?;
+                let [rx, tx] = self.link.phy(epoch).map_err(status)?;
+                let [low, high] = handle.to_le_bytes();
+                Ok(event::command_complete(opcode, &[SUCCESS, low, high, tx, rx]))
+            },
+            LE_SET_DEFAULT_PHY => {
+                let (all, tx, rx) = (params.u8()?, params.u8()?, params.u8()?);
+                let (tx, rx) = preferences(all, tx, rx);
+                Ok(done(opcode, status_of(self.link.set_default_phy(tx, rx))))
+            },
+            LE_SET_PHY => {
+                let epoch = self.epoch(params.u16()?)?;
+                let (all, tx, rx) = (params.u8()?, params.u8()?, params.u8()?);
+                // The coding this side sends with on LE Coded is the link
+                // layer's own choice (`Link::set_coding`), for new links.
+                _ = params.u16()?;
+                let (tx, rx) = preferences(all, tx, rx);
+                Ok(event::command_status(opcode, status_of(self.link.set_phy(epoch, tx, rx))))
+            },
+            _ => self.advertising(opcode, params),
+        }
+    }
+
+    /// Runs a legacy advertising command.
+    #[cfg(not(feature = "extended-advertising"))]
+    fn advertising(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
+        match opcode {
+            LE_SET_ADV_PARAMS => {
+                let interval_min = params.u16()?;
+                let interval_max = params.u16()?;
+                let kind = Kind::from_hci(params.u8()?).ok_or(INVALID_PARAMETERS)?;
+                let private = own_private(params.u8()?)?;
+                let peer = params.peer()?;
+                let (channel_map, filter_policy) = (params.u8()?, params.u8()?);
+                if !kind.is_high_duty() && interval_min > interval_max {
+                    return Err(INVALID_PARAMETERS);
+                }
+                let adv = AdvParams::new(kind)
+                    .interval(interval_min)
+                    .channel_map(channel_map)
+                    .filter_policy(filter_policy)
+                    .peer(peer)
+                    .private(private);
+                self.state.lock(|state| {
+                    if state.adv_enabled {
+                        return Err(DISALLOWED);
+                    }
+                    state.adv_params = Some(adv);
+                    Ok(done(opcode, SUCCESS))
+                })
+            },
+            // Advertising always goes out at 0 dBm.
+            LE_READ_ADV_TX_POWER => Ok(with_status(opcode, &[0])),
+            LE_SET_ADV_DATA | LE_SET_SCAN_DATA => {
+                let len = usize::from(params.u8()?);
+                let octets = params.array::<31>()?;
+                let mut data = Data::EMPTY;
+                if !data.append(octets.get(..len).ok_or(INVALID_PARAMETERS)?) {
+                    return Err(INVALID_PARAMETERS);
+                }
+                let enabled = self.state.lock(|state| {
+                    if opcode == LE_SET_ADV_DATA {
+                        state.adv_data = data;
+                    } else {
+                        state.scan_data = data;
+                    }
+                    state.adv_enabled
+                });
+                // Advertising that runs takes the new data at once.
+                Ok(done(opcode, if enabled { self.start_advertising() } else { SUCCESS }))
+            },
+            LE_SET_ADV_ENABLE => match params.u8()? {
+                0 => {
+                    self.link.stop_advertising();
+                    self.state.lock(|state| state.adv_enabled = false);
+                    Ok(done(opcode, SUCCESS))
+                },
+                1 => Ok(done(opcode, self.start_advertising())),
+                _ => Err(INVALID_PARAMETERS),
+            },
+            _ => Err(UNKNOWN_COMMAND),
+        }
+    }
+
+    /// Runs an extended advertising command. The controller has one
+    /// advertising set, connectable, undirected or with the feature
+    /// `directed-advertising` directed, without scan response data.
+    #[cfg(feature = "extended-advertising")]
+    fn advertising(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
+        match opcode {
+            LE_SET_EXT_ADV_PARAMS => self.set_params(opcode, params),
+            LE_SET_SET_ADDRESS => {
+                self.known_set(params.u8()?)?;
+                let address = params.array::<6>()?;
+                Ok(done(opcode, status_of(self.link.set_identity(address))))
+            },
+            LE_SET_EXT_ADV_DATA => self.set_data(opcode, params),
+            LE_SET_EXT_SCAN_DATA => {
+                self.known_set(params.u8()?)?;
+                let _operation = params.u8()?;
+                let _fragments = params.u8()?;
+                // The set's advertising is never scannable.
+                if params.u8()? != 0 {
+                    return Err(INVALID_PARAMETERS);
+                }
+                Ok(done(opcode, SUCCESS))
+            },
+            LE_SET_EXT_ADV_ENABLE => {
+                let enable = params.u8()?;
+                let count = params.u8()?;
+                if enable == 0 && count == 0 {
+                    self.link.stop_advertising();
+                    self.state.lock(|state| state.adv_enabled = false);
+                    return Ok(done(opcode, SUCCESS));
+                }
+                if count == 0 || enable > 1 {
+                    return Err(INVALID_PARAMETERS);
+                }
+                if count > 1 {
+                    return Err(MEMORY_FULL);
+                }
+                self.known_set(params.u8()?)?;
+                let (duration, events) = (params.u16()?, params.u8()?);
+                if enable == 0 {
+                    self.link.stop_advertising();
+                    self.state.lock(|state| state.adv_enabled = false);
+                    return Ok(done(opcode, SUCCESS));
+                }
+                // The link layer advertises until a central connects or the
+                // host stops it: a set with a duration or a number of events
+                // is refused rather than run for longer.
+                if duration != 0 || events != 0 {
+                    return Err(UNSUPPORTED);
+                }
+                Ok(done(opcode, self.start_advertising()))
+            },
+            LE_READ_MAX_ADV_LENGTH => Ok(with_status(opcode, &DATA_MAX.saturating_cast::<u16>().to_le_bytes())),
+            LE_READ_SETS => Ok(with_status(opcode, &[1])),
+            LE_REMOVE_SET => {
+                self.known_set(params.u8()?)?;
+                self.clear_set(opcode)
+            },
+            LE_CLEAR_SETS => self.clear_set(opcode),
+            _ => Err(UNKNOWN_COMMAND),
+        }
+    }
+
+    /// Forgets the advertising set, unless it advertises.
+    #[cfg(feature = "extended-advertising")]
+    fn clear_set(&self, opcode: u16) -> Result<Packet, u8> {
+        self.state.lock(|state| {
+            if state.adv_enabled {
+                return Err(DISALLOWED);
+            }
+            state.set = None;
+            state.adv_params = None;
+            state.adv_data = Data::EMPTY;
+            Ok(done(opcode, SUCCESS))
+        })
+    }
+
+    /// Refuses a handle other than the advertising set's.
+    #[cfg(feature = "extended-advertising")]
+    fn known_set(&self, handle: u8) -> Result<(), u8> {
+        if self.state.lock(|state| state.set) == Some(handle) { Ok(()) } else { Err(UNKNOWN_SET) }
+    }
+
+    /// LE Set Extended Advertising Data: whole, or in fragments while the
+    /// set does not advertise.
+    #[cfg(feature = "extended-advertising")]
+    fn set_data(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
+        /// Operation: an intermediate fragment.
+        const INTERMEDIATE: u8 = 0;
+        /// Operation: the first fragment.
+        const FIRST: u8 = 1;
+        /// Operation: the last fragment.
+        const LAST: u8 = 2;
+        /// Operation: the complete data.
+        const COMPLETE: u8 = 3;
+        /// Operation: the same data with a new advertising data ID.
+        const UNCHANGED: u8 = 4;
+        self.known_set(params.u8()?)?;
+        let operation = params.u8()?;
+        let _fragments = params.u8()?;
+        let len = usize::from(params.u8()?);
+        let octets = params.0.get(..len).ok_or(INVALID_PARAMETERS)?;
+        let enabled = self.state.lock(|state| {
+            if state.adv_enabled && !matches!(operation, COMPLETE | UNCHANGED) {
+                return Err(DISALLOWED);
+            }
+            match operation {
+                FIRST | COMPLETE => {
+                    let mut data = Data::EMPTY;
+                    if !data.append(octets) {
+                        return Err(INVALID_PARAMETERS);
+                    }
+                    state.adv_data = data;
+                },
+                INTERMEDIATE | LAST => {
+                    if !state.adv_data.append(octets) {
+                        return Err(INVALID_PARAMETERS);
+                    }
+                },
+                UNCHANGED if len == 0 => {},
+                _ => return Err(INVALID_PARAMETERS),
+            }
+            Ok(state.adv_enabled)
+        })?;
+        // Advertising that runs takes the new data, with a new advertising
+        // data ID, at once.
+        Ok(done(opcode, if enabled { self.start_advertising() } else { SUCCESS }))
+    }
+
+    /// LE Set Extended Advertising Parameters (v1) of the one set.
+    #[cfg(feature = "extended-advertising")]
+    fn set_params(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
+        /// Properties: connectable.
+        const CONNECTABLE: u16 = 0x0001;
+        /// Properties: connectable and directed, low duty cycle.
+        const DIRECTED: u16 = 0x0005;
+        let handle = params.u8()?;
+        let properties = params.u16()?;
+        let [min_low, min_mid, min_high] = params.array::<3>()?;
+        let _interval_max = params.array::<3>()?;
+        let channel_map = params.u8()?;
+        let private = own_private(params.u8()?)?;
+        let peer = params.peer()?;
+        let filter_policy = params.u8()?;
+        let _tx_power = params.u8()?;
+        let primary = params.u8()?;
+        let _skip = params.u8()?;
+        let secondary = params.u8()?;
+        let _sid = params.u8()?;
+        let _notify = params.u8()?;
+        let kind = match properties {
+            CONNECTABLE => Kind::ConnectableUndirected,
+            DIRECTED => Kind::DirectedLowDuty,
+            _ => return Err(UNSUPPORTED),
+        };
+        // The link layer's intervals end at 10.24 s.
+        if min_high != 0 {
+            return Err(UNSUPPORTED);
+        }
+        let adv = AdvParams::new(kind)
+            .interval(u16::from_le_bytes([min_low, min_mid]))
+            .channel_map(channel_map)
+            .filter_policy(filter_policy)
+            .peer(peer)
+            .private(private)
+            .secondary_phy(phy(secondary)?);
+        #[cfg(feature = "coded-phy")]
+        let adv = adv.primary_phy(phy(primary)?);
+        #[cfg(not(feature = "coded-phy"))]
+        if primary != 1 {
+            return Err(UNSUPPORTED);
+        }
+        self.state.lock(|state| {
+            if state.set.is_some_and(|set| set != handle) {
+                return Err(MEMORY_FULL);
+            }
+            if state.adv_enabled {
+                return Err(DISALLOWED);
+            }
+            state.set = Some(handle);
+            state.adv_params = Some(adv);
+            // The selected transmit power: advertising goes out at 0 dBm.
+            Ok(event::command_complete(opcode, &[SUCCESS, 0]))
+        })
+    }
+
+    /// Starts advertising with the parameters and data the host set, or
+    /// gives the reason it does not start.
+    fn start_advertising(&self) -> u8 {
+        let (params, adv, scan) = self.state.lock(|state| (state.adv_params, state.adv_data, state.scan_data));
+        let Some(params) = params else { return DISALLOWED };
+        let result = self.link.advertise(&params, adv.get(), scan.get());
+        if result.is_ok() {
+            self.state.lock(|state| state.adv_enabled = true);
+        }
+        status_of(result)
+    }
+}
+
+/// LE Encrypt: the key and the data come least significant octet first, the
+/// ECB takes them most significant octet first. The key's copies are
+/// overwritten.
+fn encrypt(opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
+    let mut key = params.array::<16>()?;
+    let mut block = params.array::<16>()?;
+    key.reverse();
+    block.reverse();
+    let mut encrypted = crypto::encrypt_block(key, block);
+    crypto::wipe(&mut key);
+    encrypted.reverse();
+    let packet = with_status(opcode, &encrypted);
+    crypto::wipe(&mut encrypted);
+    crypto::wipe(&mut block);
+    Ok(packet)
+}
+
+/// Whether the own address type asks for a resolvable private address: 0x01
+/// does not, 0x02 and 0x03 do; the public address 0x00 does not exist.
+fn own_private(kind: u8) -> Result<bool, u8> {
+    match kind {
+        OWN_RANDOM => Ok(false),
+        _ if OWN_PRIVATE.contains(&kind) => Ok(true),
+        _ => Err(INVALID_PARAMETERS),
+    }
+}
+
+/// The PHY of an HCI PHY value: 1 for LE 1M, 2 for LE 2M, 3 for LE Coded
+/// with S=8.
+#[cfg(feature = "extended-advertising")]
+const fn phy(value: u8) -> Result<Phy, u8> {
+    match value {
+        1 => Ok(Phy::M1),
+        2 => Ok(Phy::M2),
+        #[cfg(feature = "coded-phy")]
+        3 => Ok(Phy::CodedS8),
+        _ => Err(UNSUPPORTED),
+    }
+}
+
+/// The transmit and receive PHY preferences of `ALL_PHYS`, `TX_PHYS` and
+/// `RX_PHYS`: `None` where the host has none.
+const fn preferences(all: u8, tx: u8, rx: u8) -> (Option<u8>, Option<u8>) {
+    (if all & 0b01 != 0 { None } else { Some(tx) }, if all & 0b10 != 0 { None } else { Some(rx) })
+}
+
+/// The interval range, latency and timeout of a connection update or a
+/// parameter reply; the connection event lengths after them are hints the
+/// link layer does not take.
+fn range(params: &mut Params<'_>) -> Result<ParamRange, u8> {
+    let range = ParamRange::new(params.u16()?, params.u16()?, params.u16()?, params.u16()?);
+    let _event_length = (params.u16()?, params.u16()?);
+    Ok(range)
+}
+
+/// A Command Complete event with status success and `values`.
+fn with_status(opcode: u16, values: &[u8]) -> Packet {
+    let mut response = [0; 33];
+    let len = values.len().saturating_add(1);
+    if let Some((first, rest)) = response.get_mut(..len).and_then(<[u8]>::split_first_mut) {
+        *first = SUCCESS;
+        rest.copy_from_slice(values);
+    }
+    event::command_complete(opcode, response.get(..len).unwrap_or_default())
+}

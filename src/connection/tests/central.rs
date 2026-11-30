@@ -1,6 +1,6 @@
 //! The answer within the interframe space against a central that follows
 //! the acknowledgement rules of the Core specification (Vol 6, Part B,
-//! 4.5.9), as `BlueZ`'s controller does at the start of a link: the feature
+//! 4.5.9), as common central controllers do at the start of a link: the feature
 //! exchange, the version exchange, then data both ways. And a link at rest
 //! with the peripheral latency, event by event as the run loop skips or
 //! listens, for the cost of LE Ping.
@@ -174,7 +174,7 @@ impl Central {
         self.received.push((header & LLID_MASK, payload));
     }
 
-    /// What `BlueZ`'s controller sends next: the version exchange once our
+    /// What the central's controller sends next: the version exchange once our
     /// features came, then an ATT request.
     fn respond(&mut self, llid: u8, payload: &[u8]) {
         if llid != Llid::Control.bits() {
@@ -710,7 +710,7 @@ fn assert_latency_kept(trace: &[bool], extra: usize) {
 
 #[test]
 fn le_ping_on_a_resting_link_keeps_the_latency() {
-    // 60 s at 15 ms and a latency of 30, as a keyboard: two pings at the
+    // 60 s at 15 ms and a latency of 30, as an input device: two pings at the
     // default timeout of 30 s.
     let events = 4000;
     let mut quiet = resting(30, 3000);

@@ -17,7 +17,7 @@ pub(super) const SAMPLE_IRK: [u8; 16] =
 pub(super) const SAMPLE_PRAND: [u8; 3] = [0x94, 0x81, 0x70];
 /// The sample's resolvable private address: hash `0dfbaa` below prand.
 pub(super) const SAMPLE_RPA: [u8; 6] = [0xAA, 0xFB, 0x0D, 0x94, 0x81, 0x70];
-/// The central's identity: `BlueZ`'s public address.
+/// The central's identity: a public address.
 pub(super) const CENTRAL: Peer = Peer::new([1, 2, 3, 4, 5, 6], false);
 /// Our own key.
 pub(super) const LOCAL_IRK: [u8; 16] = [0x5A; 16];

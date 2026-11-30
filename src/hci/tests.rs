@@ -1,0 +1,449 @@
+//! Tests of the HCI transport: commands written and events read through
+//! `bt-hci`'s own types, as `ExternalController` writes and reads them, with
+//! the link layer's side played by the test.
+
+use super::*;
+use crate::{
+    link::{ConnectionParams, ParamRange},
+    pdu::{Llid, Peer},
+};
+use bt_hci::{
+    ControllerToHostPacket,
+    cmd::{
+        Cmd,
+        controller_baseband::{Reset, SetEventMask, SetEventMaskPage2},
+        info::{ReadBdAddr, ReadLocalSupportedCmds},
+        le::{
+            LeConnUpdate,
+            LeLongTermKeyRequestReply,
+            LeReadBufferSize,
+            LeReadLocalSupportedFeatures,
+            LeSetEventMask,
+            LeSetScanEnable,
+        },
+    },
+    data::{AclBroadcastFlag, AclPacket, AclPacketBoundary},
+    event::{Event as HciEvent, le::LeEvent},
+    param::{
+        AddrKind,
+        BdAddr,
+        ConnHandle,
+        Duration,
+        EncryptionEnabledLevel,
+        EventMask,
+        EventMaskPage2,
+        LeEventMask,
+        Status,
+    },
+};
+use core::{
+    future::Future,
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
+
+/// The central's address on the air: a resolvable private address.
+const CENTRAL_RPA: [u8; 6] = [1, 2, 3, 4, 5, 0x40];
+/// The central's identity: a public address.
+const CENTRAL: Peer = Peer::new([0x11, 0x22, 0x33, 0x44, 0x55, 0x66], false);
+/// Our resolvable private address.
+const LOCAL_RPA: [u8; 6] = [9, 8, 7, 6, 5, 0x50];
+
+/// Polls `future` once: its output, `None` if it blocks.
+fn poll_once<F: Future>(future: F) -> Option<F::Output> {
+    let mut pinned = pin!(future);
+    match pinned.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+/// Writes `packet` as `ExternalController` does; returns false if the
+/// write blocked or failed.
+fn write<P: PacketToController>(hci: &Hci<'_>, packet: &P) -> bool {
+    poll_once(hci.write(packet)).is_some_and(|result| result.is_ok())
+}
+
+/// A packet as the host reads it, `None` if nothing waits: an event's code
+/// and parameters, or an ACL packet's handle, whether it starts a message,
+/// and its data.
+#[derive(Debug, Eq, PartialEq)]
+enum Read {
+    /// ACL data: handle, start, data.
+    Acl(u16, bool, [u8; 8], usize),
+    /// An event: code, parameters.
+    Event(u8, [u8; PACKET_MAX], usize),
+}
+
+impl Read {
+    /// The event code, `None` for data.
+    fn code(&self) -> Option<u8> {
+        match *self {
+            Self::Event(code, _, _) => Some(code),
+            Self::Acl(..) => None,
+        }
+    }
+
+    /// The event parameters or the data.
+    fn octets(&self) -> &[u8] {
+        match *self {
+            Self::Event(_, ref octets, len) => octets.get(..len).unwrap_or_default(),
+            Self::Acl(_, _, ref octets, len) => octets.get(..len).unwrap_or_default(),
+        }
+    }
+}
+
+/// The next packet the host reads, parsed by `bt-hci`, `None` if nothing
+/// waits.
+fn read(hci: &Hci<'_>) -> Option<Read> {
+    let mut buffer = [0; PACKET_MAX];
+    let packet: ControllerToHostPacket<'_> = poll_once(hci.read(&mut buffer))?.ok()?;
+    match packet {
+        ControllerToHostPacket::Event(ref event) => {
+            let mut octets = [0; PACKET_MAX];
+            octets.get_mut(..event.data.len())?.copy_from_slice(event.data);
+            Some(Read::Event(event.kind.0, octets, event.data.len()))
+        },
+        ControllerToHostPacket::Acl(ref acl) => {
+            let mut octets = [0; 8];
+            let data = acl.data();
+            octets.get_mut(..data.len())?.copy_from_slice(data);
+            let start = acl.boundary_flag() == AclPacketBoundary::FirstFlushable;
+            Some(Read::Acl(acl.handle().raw(), start, octets, data.len()))
+        },
+        ControllerToHostPacket::Sync(_) | ControllerToHostPacket::Iso(_) => None,
+    }
+}
+
+/// An ACL packet on the handle 0 of one octet that starts a message.
+fn data(octet: u8) -> Read {
+    let mut octets = [0; 8];
+    octets[0] = octet;
+    Read::Acl(0, true, octets, 1)
+}
+
+/// Runs `command` through `ExternalController`'s path: writes it and reads
+/// its response, which must be the next packet. Returns its status and its
+/// return parameters after the status, `None` without a response for the
+/// command.
+fn exec<C: Cmd + PacketToController>(hci: &Hci<'_>, command: &C) -> Option<(u8, [u8; 70])> {
+    if !write(hci, command) {
+        return None;
+    }
+    let response = read(hci)?;
+    let octets = response.octets();
+    let opcode = C::OPCODE.to_raw().to_le_bytes();
+    let mut returned = [0; 70];
+    match (response.code()?, octets) {
+        // Command Complete: one command allowed, the opcode, the status.
+        (0x0E, &[1, low, high, status, ref rest @ ..]) if [low, high] == opcode => {
+            returned.get_mut(..rest.len())?.copy_from_slice(rest);
+            Some((status, returned))
+        },
+        // Command Status: the status, one command allowed, the opcode.
+        (0x0F, &[status, 1, low, high]) if [low, high] == opcode => Some((status, returned)),
+        _ => None,
+    }
+}
+
+/// The status of `command`, `None` without a response for it.
+fn status_of<C: Cmd + PacketToController>(hci: &Hci<'_>, command: &C) -> Option<u8> {
+    exec(hci, command).map(|(status, _)| status)
+}
+
+/// The first parameter octets of the next event: code and parameters up to
+/// four, `None` for data or nothing.
+fn event_head(hci: &Hci<'_>) -> Option<(u8, Vec4)> {
+    let response = read(hci)?;
+    let mut head = [0; 4];
+    for (target, &octet) in head.iter_mut().zip(response.octets()) {
+        *target = octet;
+    }
+    Some((response.code()?, head))
+}
+
+/// Four octets.
+type Vec4 = [u8; 4];
+
+/// Starts a link on the link layer's side, from the central's resolvable
+/// private address resolved to its identity, to ours, and returns its
+/// epoch.
+fn connect(shared: &Shared) -> Epoch {
+    shared.set_connected(true);
+    let epoch = shared.set_info(
+        (Peer::new(CENTRAL_RPA, true), Some(CENTRAL), Peer::new(LOCAL_RPA, true)),
+        ConnectionParams::new(24, 4, 400),
+        (5, false),
+    );
+    assert!(shared.try_push_event(crate::link::Event::Connected(epoch)));
+    epoch
+}
+
+/// The transport after the host's initialisation with the events
+/// `TrouBLE` uses unmasked.
+fn initialised(shared: &Shared) -> Hci<'_> {
+    let hci = Hci::new(shared);
+    let mask = EventMask::new()
+        .enable_le_meta(true)
+        .enable_disconnection_complete(true)
+        .enable_encryption_change_v1(true)
+        .enable_encryption_key_refresh_complete(true);
+    assert_eq!(status_of(&hci, &SetEventMask::new(mask)), Some(SUCCESS));
+    let le = LeEventMask::new()
+        .enable_le_conn_complete(true)
+        .enable_le_enhanced_conn_complete_v1(true)
+        .enable_le_conn_update_complete(true)
+        .enable_le_long_term_key_request(true)
+        .enable_le_phy_update_complete(true)
+        .enable_le_data_length_change(true);
+    assert_eq!(status_of(&hci, &LeSetEventMask::new(le)), Some(SUCCESS));
+    hci
+}
+
+/// The encryption event of a successful start, or with `refresh` of a key
+/// refresh.
+const fn encrypted(refresh: bool) -> crate::link::Event { crate::link::Event::Encryption { on: true, refresh, status: 0 } }
+
+#[test]
+fn the_controller_describes_itself_as_a_peripheral_without_a_public_address() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    let (status, returned) = assert_some!(exec(&hci, &LeReadBufferSize::new()));
+    assert_eq!(status, SUCCESS);
+    let &[length_low, length_high, count, ..] = &returned;
+    assert_eq!(usize::from(u16::from_le_bytes([length_low, length_high])), ACL_MAX);
+    assert_eq!(usize::from(count), crate::link::ACL_OUT_BUFFERS);
+    let (status, returned) = assert_some!(exec(&hci, &ReadBdAddr::new()));
+    assert_eq!((status, returned.get(..6)), (SUCCESS, Some(&[0; 6][..])));
+    let (status, returned) = assert_some!(exec(&hci, &LeReadLocalSupportedFeatures::new()));
+    assert_eq!((status, returned.get(..8)), (SUCCESS, Some(&crate::connection::FEATURES[..])));
+    let (status, returned) = assert_some!(exec(&hci, &ReadLocalSupportedCmds::new()));
+    assert_eq!(status, SUCCESS);
+    // Disconnect, LE Long Term Key Request Reply, LE Set PHY; no LE Create
+    // Connection.
+    assert_eq!(returned.first().map(|octet| octet & 0x20), Some(0x20));
+    assert_eq!(returned.get(28).map(|octet| octet & 0x02), Some(0x02));
+    assert_eq!(returned.get(35).map(|octet| octet & 0x40), Some(0x40));
+    assert_eq!(returned.get(26).map(|octet| octet & 0x10), Some(0));
+}
+
+#[test]
+fn central_and_observer_commands_are_unknown() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    assert_eq!(status_of(&hci, &LeSetScanEnable::new(true, false)), Some(UNKNOWN_COMMAND));
+}
+
+#[test]
+fn a_link_is_reported_with_its_addresses_and_ends_after_its_data() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert!(shared.push_acl_in(Llid::Start, &[7], 0));
+    let mut buffer = [0; PACKET_MAX];
+    let packet = assert_ok!(assert_some!(poll_once(hci.read::<ControllerToHostPacket<'_>>(&mut buffer))));
+    let event = assert_some!(match packet {
+        ControllerToHostPacket::Event(event) => HciEvent::try_from(event).ok(),
+        ControllerToHostPacket::Acl(_) | ControllerToHostPacket::Sync(_) | ControllerToHostPacket::Iso(_) => None,
+    });
+    let complete = assert_some!(match event {
+        HciEvent::Le(LeEvent::LeEnhancedConnectionComplete(complete)) => Some(complete),
+        _ => None,
+    });
+    assert_eq!(complete.status, Status::SUCCESS);
+    assert_eq!(complete.handle, ConnHandle::new(0));
+    // The identity as a resolved public address, and both private
+    // addresses.
+    assert_eq!(complete.peer_addr_kind, AddrKind::RESOLVABLE_PRIVATE_OR_PUBLIC);
+    assert_eq!(complete.peer_addr, BdAddr::new(CENTRAL.address));
+    assert_eq!(complete.local_resolvable_private_addr, BdAddr::new(LOCAL_RPA));
+    assert_eq!(complete.peer_resolvable_private_addr, BdAddr::new(CENTRAL_RPA));
+    assert_eq!(complete.conn_interval, Duration::from_u16(24));
+    assert_eq!(complete.peripheral_latency, 4);
+    assert_eq!(read(&hci), Some(data(7)));
+    shared.set_connected(false);
+    assert!(shared.try_push_event(crate::link::Event::Disconnected(0x13)));
+    assert_eq!(event_head(&hci), Some((0x05, [0, 0, 0, 0x13])));
+    assert_eq!(read(&hci), None);
+    // The handle is gone with the link.
+    let key = LeLongTermKeyRequestReply::new(ConnHandle::new(0), [1; 16]);
+    assert_eq!(status_of(&hci, &key), Some(UNKNOWN_CONNECTION));
+}
+
+#[test]
+fn data_received_before_the_encryption_comes_before_its_event_and_data_after_it_after() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    // An unencrypted write, then the encryption, then data under its key,
+    // which may overtake an event that waited for room.
+    assert!(shared.push_acl_in(Llid::Start, &[1], 0));
+    assert!(shared.try_push_event(encrypted(false)));
+    assert_eq!(read(&hci), Some(data(1)));
+    assert!(shared.push_acl_in(Llid::Start, &[2], 1));
+    assert_eq!(event_head(&hci), Some((0x08, [0, 0, 0, 1])));
+    assert_eq!(read(&hci), Some(data(2)));
+    assert_eq!(read(&hci), None);
+}
+
+#[test]
+fn encrypted_data_waits_for_an_encryption_event_still_on_its_way() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    assert!(shared.push_acl_in(Llid::Start, &[2], 1));
+    assert_eq!(read(&hci), None);
+    assert!(shared.try_push_event(encrypted(false)));
+    assert_eq!(event_head(&hci), Some((0x08, [0, 0, 0, 1])));
+    assert_eq!(read(&hci), Some(data(2)));
+    // A key refresh: data under the old key before its event, under the new
+    // one after it.
+    assert!(shared.push_acl_in(Llid::Start, &[3], 1));
+    assert!(shared.try_push_event(encrypted(true)));
+    assert!(shared.push_acl_in(Llid::Start, &[4], 2));
+    assert_eq!(read(&hci), Some(data(3)));
+    assert_eq!(event_head(&hci), Some((0x30, [0, 0, 0, 0])));
+    assert_eq!(read(&hci), Some(data(4)));
+}
+
+#[test]
+fn data_of_a_key_whose_event_never_came_is_dropped_with_the_link() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    assert!(shared.push_acl_in(Llid::Start, &[2], 1));
+    assert_eq!(read(&hci), None);
+    shared.set_connected(false);
+    assert!(shared.try_push_event(crate::link::Event::Disconnected(0x08)));
+    assert_eq!(event_head(&hci), Some((0x05, [0, 0, 0, 0x08])));
+    assert_eq!(read(&hci), None);
+}
+
+#[test]
+fn encryption_change_v2_replaces_v1_once_unmasked() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    let page2 = EventMaskPage2::new().enable_encryption_change_v2(true);
+    assert_eq!(status_of(&hci, &SetEventMaskPage2::new(page2)), Some(SUCCESS));
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    assert!(shared.try_push_event(encrypted(false)));
+    let mut buffer = [0; PACKET_MAX];
+    let packet = assert_ok!(assert_some!(poll_once(hci.read::<ControllerToHostPacket<'_>>(&mut buffer))));
+    let change = assert_some!(match packet {
+        ControllerToHostPacket::Event(event) => match HciEvent::try_from(event) {
+            Ok(HciEvent::EncryptionChangeV2(change)) => Some(change),
+            _ => None,
+        },
+        ControllerToHostPacket::Acl(_) | ControllerToHostPacket::Sync(_) | ControllerToHostPacket::Iso(_) => None,
+    });
+    assert_eq!(change.encryption_enabled, EncryptionEnabledLevel::OnE0OrAesCcm);
+    assert_eq!(change.encryption_key_size, 16);
+}
+
+#[test]
+fn a_key_request_reaches_the_host_and_its_answer_the_link_layer() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    assert!(shared.request_ltk([1, 2, 3, 4, 5, 6, 7, 8], [0x34, 0x12]));
+    let request = assert_some!(read(&hci));
+    assert_eq!(request.code(), Some(0x3E));
+    assert_eq!(request.octets(), [0x05, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0x34, 0x12]);
+    let key = LeLongTermKeyRequestReply::new(ConnHandle::new(0), [0xAB; 16]);
+    assert_eq!(status_of(&hci, &key), Some(SUCCESS));
+    assert_eq!(shared.take_ltk(), Some(crate::link::LtkAnswer::Key([0xAB; 16])));
+    // A second answer has nothing to answer.
+    assert_eq!(status_of(&hci, &key), Some(DISALLOWED));
+}
+
+#[test]
+fn a_masked_key_request_is_refused_and_a_masked_parameter_request_rejected() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    let page1 = EventMask::new().enable_le_meta(true);
+    assert_eq!(status_of(&hci, &SetEventMask::new(page1)), Some(SUCCESS));
+    let mask = LeEventMask::new().enable_le_conn_complete(true);
+    assert_eq!(status_of(&hci, &LeSetEventMask::new(mask)), Some(SUCCESS));
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    assert!(shared.request_ltk([0; 8], [0; 2]));
+    assert_eq!(read(&hci), None);
+    assert_eq!(shared.take_ltk(), Some(crate::link::LtkAnswer::Missing));
+    shared.ask_parameters();
+    assert!(shared.try_push_event(crate::link::Event::ParamsRequested(ParamRange::new(6, 12, 0, 300))));
+    assert_eq!(read(&hci), None);
+    assert_eq!(shared.take_parameter_reply(), Some(Err(UNSUPPORTED_REMOTE)));
+}
+
+#[test]
+fn acknowledged_packets_complete_and_other_handles_are_dropped() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    let flags = (AclPacketBoundary::FirstNonFlushable, AclBroadcastFlag::PointToPoint);
+    assert!(write(&hci, &AclPacket::new(ConnHandle::new(0), flags.0, flags.1, &[5, 0, 4, 0, 1])));
+    assert!(shared.has_acl_out());
+    assert_eq!(read(&hci), None);
+    shared.acknowledged(1);
+    assert_eq!(event_head(&hci), Some((0x13, [1, 0, 0, 1])));
+    assert_eq!(read(&hci), None);
+    assert!(shared.next_acl_out().is_some());
+    assert!(write(&hci, &AclPacket::new(ConnHandle::new(5), flags.0, flags.1, &[1])));
+    assert!(!shared.has_acl_out());
+}
+
+#[test]
+fn a_connection_update_needs_the_central_procedure() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    let update = LeConnUpdate::new(
+        ConnHandle::new(0),
+        Duration::from_u16(6),
+        Duration::from_u16(12),
+        0,
+        Duration::from_u16(300),
+        Duration::from_u16(0),
+        Duration::from_u16(0),
+    );
+    // The central has not said it supports the procedure: the host then
+    // asks over L2CAP.
+    assert_eq!(status_of(&hci, &update), Some(UNSUPPORTED_REMOTE));
+    shared.set_remote_features(0x02);
+    assert_eq!(status_of(&hci, &update), Some(SUCCESS));
+    assert_eq!(shared.take_param_request(), Some([6, 12, 0, 300]));
+}
+
+#[test]
+fn a_reset_clears_the_masks_and_the_link() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    let command = Reset::new();
+    let mut reset = pin!(hci.write(&command));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(reset.as_mut().poll(&mut context).is_pending());
+    assert!(shared.take_reset());
+    shared.complete_reset();
+    assert!(reset.as_mut().poll(&mut context).is_ready());
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x0E));
+    // The default event mask leaves the LE Meta event out: the link is not
+    // reported, nor its end.
+    connect(&shared);
+    assert_eq!(read(&hci), None);
+    shared.set_connected(false);
+    assert!(shared.try_push_event(crate::link::Event::Disconnected(0x13)));
+    assert_eq!(read(&hci), None);
+    // With it, the default LE mask reports the legacy event.
+    assert_eq!(status_of(&hci, &SetEventMask::new(EventMask::new().enable_le_meta(true))), Some(SUCCESS));
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, head)| (code, head[0])), Some((0x3E, 0x01)));
+}

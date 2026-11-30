@@ -2,7 +2,7 @@
 //!
 //! Each macro logs at the defmt level of its name: `warn!` for failures,
 //! refusals and timeouts, `info!` for the rest. Which levels a build keeps is
-//! the firmware's choice, through `DEFMT_LOG` (for example `nrf_ble=info`).
+//! the firmware's choice, through `DEFMT_LOG` (for example `nrf_ll=info`).
 
 /// Logs at info level.
 macro_rules! info {

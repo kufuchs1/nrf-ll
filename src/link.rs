@@ -31,10 +31,13 @@
 //! - [`Event::Disconnected`] comes after the last fragment of its link: the
 //!   link layer queues it only once the host has read every fragment it
 //!   acknowledged.
-//! - Each [`AclIn`] says whether its PDU was received encrypted. Encrypted data
-//!   can reach the host before [`Event::Encryption`], so a security check takes
-//!   the level from that flag and from the key the host handed over itself, not
-//!   from the order of the two.
+//! - Each [`AclIn`] says whether its PDU was received encrypted, and under
+//!   which key generation ([`AclIn::key`]): 0 for none, 1 for the key of the
+//!   first encryption start, one more for each key refresh. Encrypted data can
+//!   reach the host before its [`Event::Encryption`], so a security check takes
+//!   the level from that generation and from the key the host handed over
+//!   itself, not from the order of the two. [`crate::hci`] puts the two into
+//!   the order of reception with it.
 //!
 //! The event queue holds [`EVENT_QUEUE`] events, as the thread executor stalls
 //! for about 3 s during a P-256 multiplication. The connection keeps three
@@ -561,25 +564,35 @@ impl Event {
 #[non_exhaustive]
 pub struct AclIn {
     /// Payload.
-    data:      [u8; ACL_MAX],
-    /// Whether the PDU was received encrypted, with a valid MIC.
-    encrypted: bool,
+    data:  [u8; ACL_MAX],
+    /// The key generation the PDU was received under, 0 for none.
+    key:   u32,
     /// Payload length.
-    len:       u8,
+    len:   u8,
     /// Whether it starts an L2CAP message.
-    start:     bool,
+    start: bool,
 }
 
 impl AclIn {
     /// No fragment: the buffer that [`Link::next`] fills.
-    pub const EMPTY: Self = Self { data: [0; ACL_MAX], encrypted: false, len: 0, start: false };
+    pub const EMPTY: Self = Self { data: [0; ACL_MAX], key: 0, len: 0, start: false };
 
     /// Whether the PDU was received encrypted, with a valid MIC. Set when
     /// the link layer received it, so it holds even if the host learns of
     /// the encryption later.
     #[inline]
     #[must_use = "the flag is only read"]
-    pub const fn encrypted(&self) -> bool { self.encrypted }
+    pub const fn encrypted(&self) -> bool { self.key != 0 }
+
+    /// The key generation the PDU was received under: 0 unencrypted, 1
+    /// under the key of the link's first encryption start, and one more
+    /// for each key refresh that completed before it arrived. Each
+    /// successful [`Event::Encryption`] of the link announces the next
+    /// generation, so data of a generation the host has not seen announced
+    /// yet was received after an encryption event that is still on its way.
+    #[inline]
+    #[must_use = "the generation is only read"]
+    pub const fn key(&self) -> u32 { self.key }
 
     /// The payload.
     #[inline]
@@ -1147,16 +1160,16 @@ impl Shared {
         })
     }
 
-    /// Passes received ACL data to the host, with whether it was received
-    /// encrypted. Returns false if there is no room.
-    pub(crate) fn push_acl_in(&self, llid: Llid, payload: &[u8], encrypted: bool) -> bool {
+    /// Passes received ACL data to the host, with the key generation it was
+    /// received under, 0 for none. Returns false if there is no room.
+    pub(crate) fn push_acl_in(&self, llid: Llid, payload: &[u8], key: u32) -> bool {
         let mut data: [u8; ACL_MAX] = [0; ACL_MAX];
         let len = payload.len().min(ACL_MAX);
         if let (Some(target), Some(source)) = (data.get_mut(..len), payload.get(..len)) {
             target.copy_from_slice(source);
         }
         let start = llid != Llid::Continuation;
-        self.acl_in.try_send(AclIn { data, encrypted, len: len.saturating_cast(), start }).is_ok()
+        self.acl_in.try_send(AclIn { data, key, len: len.saturating_cast(), start }).is_ok()
     }
 
     /// Queues an event for the host, waiting for room.
@@ -1565,28 +1578,6 @@ impl<'shared> Link<'shared> {
             own: self.shared.own_address(key),
             #[cfg(feature = "directed-advertising")]
             target: self.shared.directed_target((params.private, params.kind, params.peer)),
-        })
-    }
-
-    /// [`Self::advertise`] with `fill` and `encrypt` in place of the RNG
-    /// and the ECB, for the host tests: our private address is a new one
-    /// each call, not kept for its lifetime, which needs the clock.
-    #[cfg(all(test, feature = "directed-advertising"))]
-    pub(crate) fn advertise_drawn<Fill, Encrypt>(
-        self,
-        params: &AdvParams,
-        (adv, scan): (&[u8], &[u8]),
-        mut fill: Fill,
-        encrypt: Encrypt,
-    ) -> Result<(), Error>
-    where
-        Fill: FnMut(&mut [u8]),
-        Encrypt: Fn([u8; 16], [u8; 16]) -> [u8; 16] + Copy,
-    {
-        let identity = self.shared.state.lock(|state| state.adv.address);
-        self.advertise_with(params, adv, scan, |key| OnAir {
-            own:    key.map_or(identity, |private_key| new_private_address(private_key, &mut fill, encrypt)),
-            target: self.shared.directed_target_with((params.private, params.kind, params.peer), &mut fill, encrypt),
         })
     }
 
@@ -2262,6 +2253,35 @@ impl<'shared> Link<'shared> {
         self.shared.wakeup.signal(());
         Ok(())
     }
+
+    /// Takes the next received fragment, if one waits, as [`Self::try_next`]
+    /// does for fragments: the link layer then counts it as read.
+    pub(crate) fn try_acl(&self) -> Option<AclIn> {
+        let received = self.shared.acl_in.try_receive().ok()?;
+        self.shared.acl_taken.signal(());
+        Some(received)
+    }
+
+    /// Takes the next event, if one waits.
+    pub(crate) fn try_event(&self) -> Option<Event> { self.shared.events.try_receive().ok() }
+
+    /// Waits until an event waits, a received fragment waits if `acl`, or
+    /// the link layer took a fragment for the air or the central
+    /// acknowledged some: what [`crate::hci`] reports next may have changed.
+    pub(crate) async fn output_changed(&self, acl: bool) {
+        let fragment = async {
+            if acl {
+                self.shared.acl_in.ready_to_receive().await;
+            } else {
+                core::future::pending::<()>().await;
+            }
+        };
+        let event = self.shared.events.ready_to_receive();
+        _ = select(select(event, fragment), self.shared.tx_room.wait()).await;
+    }
+
+    /// The data length new links start with: payload octets and time.
+    pub(crate) fn suggested_length(&self) -> [u16; 2] { self.shared.state.lock(|state| state.suggested_length) }
 
     /// Free places for fragments towards the air.
     #[inline]
