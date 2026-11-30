@@ -43,7 +43,9 @@
 //! stall for seconds during a P-256 multiplication in software (about 3 s on
 //! the nRF51). The connection keeps three
 //! more until the queue has room, and ends the link with a hardware failure
-//! (0x03) if a fourth one does not fit.
+//! (0x03) if a fourth one does not fit. An update's event that waits there
+//! never holds off the central's next update: that procedure ended at its
+//! instant.
 //!
 //! # Sending
 //!
@@ -557,12 +559,6 @@ pub enum Event {
 impl Event {
     /// Whether this starts a link.
     pub(crate) const fn is_connected(&self) -> bool { matches!(self, Self::Connected(_)) }
-
-    /// Whether this reports connection parameters.
-    pub(crate) const fn is_params_update(&self) -> bool { matches!(self, Self::ParamsUpdated { params: _, status: _ }) }
-
-    /// Whether this reports a PHY.
-    pub(crate) const fn is_phy_update(&self) -> bool { matches!(self, Self::PhyUpdated { rx: _, status: _, tx: _ }) }
 }
 
 /// A received ACL fragment.

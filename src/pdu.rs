@@ -586,9 +586,13 @@ impl ParamCheck {
     }
 }
 
-/// Whether a data channel map has at least two channels and no reserved bits.
+/// Whether a data channel map has at least two used channels. The bits of
+/// channels 37 to 39 are reserved and ignored on receipt (Core, Vol 1, Part E,
+/// 2.1), as [`crate::channel::UsedChannels::new`] does, so they neither end
+/// the link nor count toward the two.
 pub(crate) fn valid_channel_map(map: [u8; 5]) -> bool {
-    map[4] & 0xE0 == 0 && map.iter().map(|byte| byte.count_ones()).sum::<u32>() >= 2
+    let [m0, m1, m2, m3, m4] = map;
+    [m0, m1, m2, m3, m4 & 0x1F].iter().map(|byte| byte.count_ones()).sum::<u32>() >= 2
 }
 
 /// LE 1M data access address constraints (Core, Vol 6, Part B, 2.1.2).
@@ -797,7 +801,9 @@ mod tests {
     fn invalid_channel_maps_are_rejected() {
         assert!(!valid_channel_map([0; 5]));
         assert!(!valid_channel_map([1, 0, 0, 0, 0]));
-        assert!(!valid_channel_map([3, 0, 0, 0, 0x80]));
+        // Reserved bits are ignored, and do not count as used channels.
+        assert!(valid_channel_map([3, 0, 0, 0, 0x80]));
+        assert!(!valid_channel_map([1, 0, 0, 0, 0xE0]));
         assert!(valid_channel_map([3, 0, 0, 0, 0]));
         assert!(valid_channel_map([0xFF, 0xFF, 0xFF, 0xFF, 0x1F]));
     }

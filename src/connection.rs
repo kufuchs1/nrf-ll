@@ -111,6 +111,9 @@ pub const FEATURES: [u8; 8] = [
     0,
     0,
 ];
+/// Feature bits valid from controller to controller (Core, Vol 6, Part B,
+/// 4.6), Zephyr's `LL_FEAT_BIT_MASK_VALID`: the others are ignored on receipt.
+const FEATURES_VALID: u64 = 0xEF_F787_CF2F;
 /// Feature bit in the first octet: LE data packet length extension.
 const FEATURE_DATA_LENGTH: u8 = 0x20;
 /// Feature bit in the second octet: the LE Coded PHY (bit 11).
@@ -404,19 +407,6 @@ enum Request {
     Requested(At),
 }
 
-/// The host event of an earlier update that a procedure with an instant
-/// waits for while it is retained ([`Connection::instant_busy`]).
-#[derive(Clone, Copy)]
-enum Retained {
-    /// None: a channel map update tells the host nothing.
-    Nothing,
-    /// [`Event::ParamsUpdated`], for a connection update or a connection
-    /// parameter request.
-    ParamsUpdate,
-    /// [`Event::PhyUpdated`], for a PHY update.
-    PhyUpdate,
-}
-
 /// The side that started a procedure.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Side {
@@ -677,7 +667,8 @@ struct Room {
     /// Data PDUs the host can take: none while it waits for the link's
     /// start.
     acl:     u8,
-    /// Control PDUs that can wait for processing after the event.
+    /// Control PDUs that can wait for processing after the event and whose
+    /// answers find room in the queue towards the air.
     control: u8,
 }
 
@@ -938,7 +929,8 @@ pub struct Connection {
     phy_request:            Request = Request::NotStarted,
     /// The side that started the running PHY procedure: the central's
     /// `LL_PHY_REQ` takes the place of ours, and an `LL_UNKNOWN_RSP` naming
-    /// `LL_PHY_REQ` then answers nothing of ours.
+    /// `LL_PHY_REQ` then answers nothing of ours, while an
+    /// `LL_REJECT_EXT_IND` naming it ends nothing of the central's procedure.
     phy_started_by:         Side = Side::Peripheral,
     /// PHY procedure completion awaiting notification.
     phy_status:             Option<u8> = None,
@@ -1347,7 +1339,10 @@ impl Connection {
     const fn classify(&mut self, header: u8, len: u8, mic_ok: bool, address: At) -> Option<bool> {
         let llid = header & LLID_MASK;
         let maximum = ACL_MAX.saturating_add(if self.encryption.phase.rx_on() { MIC_LEN } else { 0 });
-        if llid == 0 || usize::from(len) > maximum || (len == 0 && llid != Llid::Continuation.bits()) {
+        // LLID 00 is reserved (Core, Vol 6, Part B, 2.4): such a PDU is
+        // acknowledged and dropped, as in Zephyr (`ull_conn_rx` in
+        // `ull_conn.c`), not taken as an empty start or control PDU.
+        if usize::from(len) > maximum || (len == 0 && llid != Llid::Continuation.bits() && llid != 0) {
             self.abort = Some(ERROR_INVALID_PARAMETERS);
             return None;
         }
@@ -1378,7 +1373,8 @@ impl Connection {
         }
         // A control PDU waits for processing after the event; data goes to
         // the host at once and needs room there, counted before the event.
-        if len != 0 {
+        // A PDU with the reserved LLID is never delivered and takes none.
+        if len != 0 && llid != 0 {
             let room = if llid == Llid::Control.bits() { &mut self.room.control } else { &mut self.room.acl };
             if *room == 0 {
                 // No room for it: the central sends it again.
@@ -2097,7 +2093,7 @@ impl Connection {
             return;
         }
         match code {
-            OP_CONNECTION_UPDATE_IND | OP_CONNECTION_PARAM_REQ | OP_CONNECTION_PARAM_RSP => {
+            OP_CONNECTION_UPDATE_IND | OP_CONNECTION_PARAM_REQ => {
                 self.handle_parameters(code, params);
             },
             OP_CHANNEL_MAP_IND => {
@@ -2108,7 +2104,7 @@ impl Connection {
                         self.abort = Some(ERROR_INVALID_PARAMETERS);
                     } else if !future_instant(self.counter, instant) {
                         self.abort = Some(ERROR_INSTANT_PASSED);
-                    } else if self.instant_busy(Retained::Nothing) {
+                    } else if self.instant_busy() {
                         self.abort = Some(ERROR_PDU_NOT_ALLOWED);
                     } else {
                         self.channel_update = Some((UsedChannels::new(map), instant));
@@ -2145,6 +2141,11 @@ impl Connection {
             OP_PING_REQ => self.enqueue(Llid::Control, &[OP_PING_RSP]),
             OP_PING_RSP => self.ping_request = None,
             OP_VERSION_IND | OP_PHY_RSP | OP_POWER_CONTROL_RSP | OP_POWER_CHANGE_IND => {},
+            // Among them `LL_CONNECTION_PARAM_RSP`, which a central never
+            // sends: it answers our request with `LL_CONNECTION_UPDATE_IND`
+            // or `LL_REJECT_EXT_IND` (Core, Vol 6, Part B, 5.1.7.2), and
+            // learns it is unknown as in Zephyr (`ull_llcp_remote.c`, which
+            // maps it to `PROC_UNKNOWN` for either role).
             _ => self.enqueue(Llid::Control, &[OP_UNKNOWN_RSP, code]),
         }
         info!("control {=u8:#04x}", code);
@@ -2206,10 +2207,21 @@ impl Connection {
     }
 
     /// Answers the feature exchange of the central, and takes its answer to
-    /// ours. The first byte holds the features both sides use.
+    /// ours. The first byte holds the features both sides use. The host and
+    /// this side see only the bits valid between controllers, as in Zephyr's
+    /// `feature_filter`, and for the central's request a first byte of the
+    /// features both use, as in its `llcp_pdu_decode_feature_req`
+    /// (`ull_llcp_pdu.c`): the host learns the used features (Core, Vol 4,
+    /// Part E, 7.7.65.4).
     const fn handle_features(&mut self, code: u8, params: &[u8]) {
-        let Some(&features) = params.first_chunk::<8>() else { return };
-        let [central, ..] = features;
+        let Some(&received) = params.first_chunk::<8>() else { return };
+        let [central, ..] = received;
+        let mut features = (u64::from_le_bytes(received) & FEATURES_VALID).to_le_bytes();
+        if code != OP_FEATURE_RSP {
+            // The central's request lists what it supports; its answer to
+            // ours has the first byte both use already.
+            features[0] &= FEATURES[0];
+        }
         self.central_features = Some(features);
         if code == OP_FEATURE_RSP {
             self.features_request = Request::Done;
@@ -2223,7 +2235,7 @@ impl Connection {
 
     /// Takes connection updates, answers the central's parameter requests
     /// and takes its answer to the host's.
-    fn handle_parameters(&mut self, code: u8, params: &[u8]) {
+    const fn handle_parameters(&mut self, code: u8, params: &[u8]) {
         match code {
             OP_CONNECTION_UPDATE_IND => {
                 let Some(mut update) = parse_update(params) else {
@@ -2232,7 +2244,7 @@ impl Connection {
                 };
                 if !future_instant(self.counter, update.instant) {
                     self.abort = Some(ERROR_INSTANT_PASSED);
-                } else if self.instant_busy(Retained::ParamsUpdate) {
+                } else if self.instant_busy() {
                     self.abort = Some(ERROR_PDU_NOT_ALLOWED);
                 } else {
                     // The update answers a request of the host; the host
@@ -2242,11 +2254,6 @@ impl Connection {
                     self.remote_update = None;
                 }
             },
-            OP_CONNECTION_PARAM_RSP => {
-                // Only a peripheral sends this PDU; a central answers our
-                // request with UPDATE_IND or REJECT_EXT_IND (Core 5.1.7.2).
-                self.abort = Some(ERROR_PDU_NOT_ALLOWED);
-            },
             OP_CONNECTION_PARAM_REQ => {
                 if !valid_request(params) {
                     self.enqueue(Llid::Control, &[
@@ -2254,7 +2261,7 @@ impl Connection {
                         OP_CONNECTION_PARAM_REQ,
                         ERROR_INVALID_PARAMETERS,
                     ]);
-                } else if self.instant_busy(Retained::ParamsUpdate) {
+                } else if self.instant_busy() {
                     self.enqueue(Llid::Control, &[
                         OP_REJECT_EXT_IND,
                         OP_CONNECTION_PARAM_REQ,
@@ -2327,7 +2334,7 @@ impl Connection {
         let instant = u16::from_le_bytes([instant0, instant1]);
         if !future_instant(self.counter, instant) {
             self.abort = Some(ERROR_INSTANT_PASSED);
-        } else if self.instant_busy(Retained::PhyUpdate) {
+        } else if self.instant_busy() {
             self.abort = Some(ERROR_PDU_NOT_ALLOWED);
         } else if phy != self.phy || other != self.tx_phy {
             self.next_tx_phy = other;
@@ -2404,11 +2411,19 @@ impl Connection {
         match opcode {
             // An unknown response naming `LL_PHY_REQ` ends only a request of
             // ours that waits for its answer, not the central's procedure.
+            // A rejection of our request that crossed the central's
+            // `LL_PHY_REQ` ends only ours as well (Core, Vol 6, Part B, 5.3):
+            // the central's procedure keeps its response timeout and the PHY
+            // ahead until its `LL_PHY_UPDATE_IND`, as Zephyr completes only
+            // the local procedure on `LP_PU_EVT_REJECT` (`ull_llcp_phy.c`)
+            // and the remote one keeps waiting.
             OP_PHY_REQ if code != OP_UNKNOWN_RSP || self.unknown_to_ours(code, params) => {
-                self.phy_request = Request::Done;
-                // No PHY is ahead once our request ended.
-                #[cfg(feature = "coded-phy")]
-                self.expect_tx_phys(0);
+                if matches!(self.phy_started_by, Side::Peripheral) {
+                    self.phy_request = Request::Done;
+                    // No PHY is ahead once our request ended.
+                    #[cfg(feature = "coded-phy")]
+                    self.expect_tx_phys(0);
+                }
                 if self.host_phy.is_some() {
                     self.phy_status = Some(error);
                 }
@@ -2454,22 +2469,16 @@ impl Connection {
 
     /// Whether a procedure with an instant the central starts collides with
     /// one that is pending (Core, Vol 6, Part B, 5.3): a channel map,
-    /// connection or PHY update waits for its instant, or, as `retained`
-    /// says, the host has yet to receive the event of an earlier update of
-    /// the new one's kind, which a connection or PHY update waits for so that
-    /// the host learns of each update before the next one. A channel map
-    /// update tells the host nothing and waits for no event. The callers
-    /// differ only in that and in their answer: a connection, PHY or channel
-    /// map update ends the link, a connection parameter request is rejected.
-    fn instant_busy(&self, retained: Retained) -> bool {
-        self.channel_update.is_some()
-            || self.param_update.is_some()
-            || self.phy_update.is_some()
-            || self.notifications.iter().flatten().any(|event| match retained {
-                Retained::Nothing => false,
-                Retained::ParamsUpdate => event.is_params_update(),
-                Retained::PhyUpdate => event.is_phy_update(),
-            })
+    /// connection or PHY update waits for its instant. An event of an
+    /// earlier update that the host has yet to receive does not count: that
+    /// procedure ended at its instant, and its event waits in
+    /// `notifications`, behind which a later update's event queues, as
+    /// Zephyr keeps the notification's buffer from the PDU on
+    /// (`llcp_rx_node_retain` in `ull_llcp_conn_upd.c`). A connection, PHY or
+    /// channel map update ends the link, a connection parameter request is
+    /// rejected.
+    const fn instant_busy(&self) -> bool {
+        self.channel_update.is_some() || self.param_update.is_some() || self.phy_update.is_some()
     }
 
     /// Event to listen at after skipping from the current one: as many as
@@ -2862,7 +2871,14 @@ impl Connection {
     /// for the central's packets in the coming event.
     fn prepare_room(&mut self, shared: &Shared) {
         self.exchange_budget_us = self.exchange_us();
-        let free = RX_SLOTS.saturating_sub(self.pending.len());
+        // A control PDU is taken only if its answer, one at most, will find
+        // room in the queue towards the air, less one entry kept for this
+        // side's own requests; otherwise it is not acknowledged and the
+        // central sends it again (Core, Vol 6, Part B, 4.5.9), where a full
+        // queue would end the link. Zephyr's remote procedures likewise wait
+        // for a TX buffer (`llcp_tx_alloc_peek` in `ull_llcp_remote.c`).
+        let answers = QUEUE_LEN.saturating_sub(self.queue.len()).saturating_sub(1);
+        let free = RX_SLOTS.saturating_sub(self.pending.len()).min(answers);
         // Data waits while the host has not got the link's start, so it
         // never learns of data before the link.
         let acl = if self.notifications.iter().flatten().any(Event::is_connected) { 0 } else { shared.acl_room() };
@@ -3640,7 +3656,9 @@ impl Connection {
         if (len != 0 && !ping) || header & MD != 0 {
             self.skipped = self.latency;
         }
-        if len == 0 {
+        // The reserved LLID: acknowledged in `Self::classify`, never
+        // delivered.
+        if len == 0 || header & LLID_MASK == 0 {
             return;
         }
         let payload = source.get(DATA_HEADER_LEN..DATA_HEADER_LEN.saturating_add(usize::from(len))).unwrap_or_default();
@@ -4024,9 +4042,13 @@ const fn is_ping(opcode: u8) -> bool { matches!(opcode, OP_PING_REQ | OP_PING_RS
 const fn limit_flags(level: usize, top: usize) -> u8 { u8::from(level == 0) | u8::from(level >= top).wrapping_shl(1) }
 
 /// Whether a connection parameter request or response has parameters within
-/// the specification: an interval range, latency and supervision timeout.
+/// the specification: an interval range, latency, supervision timeout and a
+/// preferred periodicity no greater than the range's maximum (Core, Vol 6,
+/// Part B, 2.4.2.16), as Zephyr's `cu_check_conn_parameters`
+/// (`ull_llcp_conn_upd.c`) checks.
 const fn valid_request(params: &[u8]) -> bool {
-    let Some([min0, min1, max0, max1, latency0, latency1, timeout0, timeout1]) = field::<8>(params, 0) else {
+    let Some([min0, min1, max0, max1, latency0, latency1, timeout0, timeout1, periodicity]) = field::<9>(params, 0)
+    else {
         return false;
     };
     let min = u16::from_le_bytes([min0, min1]);
@@ -4034,6 +4056,7 @@ const fn valid_request(params: &[u8]) -> bool {
     let latency = u16::from_le_bytes([latency0, latency1]);
     let timeout = u16::from_le_bytes([timeout0, timeout1]);
     min <= max
+        && u16::from_le_bytes([periodicity, 0]) <= max
         && ParamCheck { interval: min, latency, timeout, win_offset: 0, win_size: 1 }.is_valid()
         && ParamCheck { interval: max, latency, timeout, win_offset: 0, win_size: 1 }.is_valid()
 }

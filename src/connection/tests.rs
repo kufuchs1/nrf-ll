@@ -406,8 +406,9 @@ fn new_authenticated_packet_acknowledges_acl() {
 #[test]
 fn malformed_data_packets_fail_closed() {
     // Payloads up to 251 octets fit the receive buffer, whatever the
-    // negotiated length; with a MIC no length field can exceed it.
-    for (header, len, encrypted) in [(0, 1, false), (2, 0, false), (3, 0, true), (2, 252, false)] {
+    // negotiated length; with a MIC no length field can exceed it. The
+    // reserved LLID is dropped instead, but not past the length limit.
+    for (header, len, encrypted) in [(0, 252, false), (2, 0, false), (3, 0, true), (2, 252, false)] {
         let mut link = connection();
         link.encryption.phase = if encrypted { Phase::Encrypted } else { Phase::Plain };
         assert_eq!(link.receive(header, len, true, 999, &Shared::new()), None);
@@ -1131,6 +1132,65 @@ fn a_central_parameter_request_is_accepted_or_rejected_when_invalid() {
 }
 
 #[test]
+fn a_control_pdu_waits_unacknowledged_while_its_answer_finds_no_room() {
+    let shared = Shared::new();
+    let mut link = connection();
+    // Answers the central has not acknowledged yet: with one entry left
+    // for this side's own requests, room remains for one more answer.
+    link.enqueue(Llid::Control, &[OP_PING_RSP]);
+    link.enqueue(Llid::Control, &[OP_PING_RSP]);
+    let header = |current: &Connection| {
+        Llid::Control.bits() | if current.seq.nesn { SN } else { 0 } | if current.seq.sn { NESN } else { 0 }
+    };
+    let before = link.seq.nesn;
+    assert_eq!(link.receive(header(&link), 1, true, 100, &shared), Some(true));
+    assert_ne!(link.seq.nesn, before);
+    link.enqueue(Llid::Control, &[OP_PING_RSP]);
+    // Now none: the central's PDU is not acknowledged, and it sends it
+    // again, instead of the queue overflowing and ending the link.
+    let unchanged = link.seq.nesn;
+    link.seq.received = false;
+    assert_eq!(link.receive(header(&link), 1, true, 200, &shared), Some(true));
+    assert_eq!(link.seq.nesn, unchanged);
+    assert!(!link.seq.received);
+    assert_eq!(link.abort, None);
+}
+
+#[test]
+fn a_central_parameter_request_with_a_periodicity_beyond_its_range_is_rejected() {
+    // Interval_Max is 24: a periodicity of 24 is allowed, 25 is not.
+    let mut request = parameter_request(OP_CONNECTION_PARAM_REQ);
+    request[9] = 24;
+    let mut link = encrypted();
+    link.handle_control(&request, true);
+    assert!(link.remote_request.is_some());
+    request[9] = 25;
+    link = encrypted();
+    link.handle_control(&request, true);
+    assert!(link.remote_request.is_none());
+    assert_eq!(
+        link.queue
+            .front()
+            .copied()
+            .map(|queued| queued.data[..3] == [OP_REJECT_EXT_IND, OP_CONNECTION_PARAM_REQ, ERROR_INVALID_PARAMETERS]),
+        Some(true)
+    );
+}
+
+#[test]
+fn a_parameter_response_from_the_central_is_unknown() {
+    // Only a peripheral sends it: the central learns it is unknown, and the
+    // link goes on.
+    let mut link = encrypted();
+    link.handle_control(&parameter_request(OP_CONNECTION_PARAM_RSP), true);
+    assert_eq!(link.abort, None);
+    assert_eq!(
+        link.queue.front().copied().map(|queued| queued.data[..2] == [OP_UNKNOWN_RSP, OP_CONNECTION_PARAM_RSP]),
+        Some(true)
+    );
+}
+
+#[test]
 fn the_host_asks_for_parameters_only_after_features_and_phy_and_learns_a_refusal() {
     let shared = Shared::new();
     let mut link = encrypted();
@@ -1138,7 +1198,8 @@ fn the_host_asks_for_parameters_only_after_features_and_phy_and_learns_a_refusal
     assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PERIPHERAL_FEATURE_REQ));
     link.queue.clear();
     link.handle_control(&[OP_FEATURE_RSP, 0x1F, 1, 0, 0, 0, 0, 0, 0], true);
-    assert_eq!(link.central_features, Some([0x1F, 1, 0, 0, 0, 0, 0, 0]));
+    // LE Ping (bit 4) is not valid between controllers, and dropped.
+    assert_eq!(link.central_features, Some([0x0F, 1, 0, 0, 0, 0, 0, 0]));
     link.start_procedures(At(0), &shared);
     if chip::PHY_2M {
         assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PHY_REQ));
@@ -1178,6 +1239,21 @@ fn the_feature_answer_keeps_only_the_shared_first_byte() {
     link.handle_control(&[OP_FEATURE_REQ, 0x01, 0xFF, 0, 0, 0, 0, 0, 0], true);
     let response = *assert_some!(link.queue.front());
     assert_eq!(response.data[..3], [OP_FEATURE_RSP, 0x01, FEATURES[1]]);
+}
+
+#[test]
+fn the_host_learns_only_the_valid_and_used_features_of_the_central() {
+    // Its request: bits not valid between controllers are dropped, and the
+    // first byte holds the features both use.
+    let mut link = encrypted();
+    link.handle_control(&[OP_FEATURE_REQ, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], true);
+    assert_eq!(link.central_features, Some([0x2F & FEATURES[0], 0xCF, 0x87, 0xF7, 0xEF, 0, 0, 0]));
+    let response = *assert_some!(link.queue.front());
+    assert_eq!(response.data[..3], [OP_FEATURE_RSP, FEATURES[0], FEATURES[1]]);
+    // Its answer to ours has the used first byte already.
+    let mut answered = encrypted();
+    answered.handle_control(&[OP_FEATURE_RSP, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], true);
+    assert_eq!(answered.central_features, Some([0x2F, 0xCF, 0x87, 0xF7, 0xEF, 0, 0, 0]));
 }
 
 #[test]
@@ -1353,33 +1429,32 @@ fn a_parameter_request_during_another_instant_is_a_transaction_collision() {
 }
 
 #[test]
-fn a_retained_update_event_holds_off_only_an_update_of_its_kind() {
+fn a_retained_update_event_holds_off_no_update() {
     let params = Event::ParamsUpdated { params: ConnectionParams::new(12, 0, 600), status: 0 };
     let phy = Event::PhyUpdated { rx: 1, status: 0, tx: 1 };
     let channel_map = [OP_CHANNEL_MAP_IND, 0x0F, 0xF0, 0x00, 0xFF, 0x01, 10, 0];
     let phy_update = [OP_PHY_UPDATE_IND, 1, 1, 10, 0];
+    // The earlier update ended at its instant; only its event waits for the
+    // host (Core, Vol 6, Part B, 5.3).
     for retained in [params, phy] {
-        // A channel map update waits for no event.
         let mut link = connection();
         link.notifications[0] = Some(retained);
         link.handle_control(&channel_map, false);
         assert_eq!(link.abort, None);
         assert!(link.channel_update.is_some());
-        // A connection update and a parameter request wait for the event of
-        // an earlier connection update, a PHY update for that of a PHY
-        // update.
         let mut update = connection();
         update.notifications[0] = Some(retained);
         update.handle_control(&update_to(24), false);
-        assert_eq!(update.abort.is_some(), retained.is_params_update());
+        assert_eq!(update.abort, None);
+        assert!(update.param_update.is_some());
         let mut request = connection();
         request.notifications[0] = Some(retained);
         request.handle_control(&parameter_request(OP_CONNECTION_PARAM_REQ), false);
-        assert_eq!(request.remote_request.is_none(), retained.is_params_update());
+        assert!(request.remote_request.is_some());
         let mut phys = connection();
         phys.notifications[0] = Some(retained);
         phys.handle_control(&phy_update, false);
-        assert_eq!(phys.abort.is_some(), retained.is_phy_update());
+        assert_eq!(phys.abort, None);
     }
 }
 
@@ -1586,7 +1661,8 @@ fn host_remote_queries_work_without_encryption_and_version_is_sent_once() {
     link.handle_control(&[OP_FEATURE_RSP, 31, 1, 0, 0, 0, 0, 0, 0], false);
     link.service_queries(At(10), &shared);
     assert_eq!(link.host_queries, 0);
-    assert_eq!(shared.take_event(), Some(Event::RemoteFeatures { features: [31, 1, 0, 0, 0, 0, 0, 0], status: 0 }));
+    // LE Ping (bit 4) is not valid between controllers, and dropped.
+    assert_eq!(shared.take_event(), Some(Event::RemoteFeatures { features: [15, 1, 0, 0, 0, 0, 0, 0], status: 0 }));
     assert_eq!(shared.take_event(), Some(Event::RemoteVersion([11, 1, 2, 3, 4])));
     assert_eq!(queued(&shared), 0);
 }
@@ -1775,6 +1851,31 @@ fn data_of_one_event_goes_to_the_host_at_once_and_control_waits_for_the_event_en
     assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PING_RSP));
     assert_eq!(link.stats.received, 4);
     assert!(link.pending.is_empty());
+}
+
+#[test]
+fn a_pdu_with_the_reserved_llid_is_acknowledged_and_dropped() {
+    let shared = Shared::new();
+    let mut link = connection();
+    let mut rx = PacketBuffer::ZERO;
+    for (header, payload) in [(0_u8, &[0xA1_u8, 0xA2][..]), (SN, &[][..])] {
+        rx.0[0] = header;
+        rx.0[1] = assert_ok!(u8::try_from(payload.len()));
+        rx.0.get_mut(DATA_HEADER_LEN..DATA_HEADER_LEN + payload.len()).unwrap_or_default().copy_from_slice(payload);
+        let nesn = link.seq.nesn;
+        assert_eq!(link.receive(header, rx.0[1], true, 999, &shared), Some(true));
+        assert_eq!(link.abort, None);
+        assert!(link.seq.received);
+        assert_ne!(link.seq.nesn, nesn);
+        // It takes no room at the host.
+        assert_eq!(usize::from(link.room.acl), shared.acl_room());
+        link.stash(&rx, false, &shared);
+    }
+    link.process(&shared);
+    // Nothing reached the host or waits.
+    assert!(shared.take_acl_in().is_none());
+    assert!(link.pending.is_empty());
+    assert!(link.queue.is_empty());
 }
 
 /// Receives a control PDU of 40 octets with the opcode `opcode` on `link`
@@ -2251,7 +2352,7 @@ fn owed_update_complete_events_wait_for_room_instead_of_being_dropped() {
     let mut updates = 0;
     for _ in 0_i32..8_i32 {
         while let Some(event) = shared.take_event() {
-            updates += usize::from(event.is_params_update());
+            updates += usize::from(matches!(event, Event::ParamsUpdated { params: _, status: _ }));
         }
         link.flush_notifications(&shared);
     }
@@ -3324,6 +3425,47 @@ fn during_a_key_refresh_only_an_encrypted_unknown_response_ends_our_procedure() 
             assert_eq!(send_queue(&mut link, &shared), vec![(OP_START_ENC_RSP, true)]);
         }
     }
+}
+
+#[cfg(feature = "_nrf52")]
+#[test]
+fn a_rejection_of_our_crossed_phy_request_ends_only_ours() {
+    let shared = Shared::with_all_events();
+    let mut link = connection();
+    link.host_phy = Some([2, 2]);
+    #[cfg(not(feature = "coded-phy"))]
+    link.set_preferred_phys([2, 2]);
+    #[cfg(feature = "coded-phy")]
+    link.set_preferred_phys([6, 6]);
+    link.start_procedures(At(0), &shared);
+    assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PHY_REQ));
+    link.queue.clear();
+    // The central's request crosses ours and takes its place.
+    link.handle_control(&[OP_PHY_REQ, 7, 7], false);
+    assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PHY_RSP));
+    link.queue.clear();
+    #[cfg(feature = "coded-phy")]
+    let ahead = link.phy_ahead;
+    #[cfg(feature = "coded-phy")]
+    assert!(ahead.is_some());
+    // Its rejection of ours ends ours alone: the host learns of it, and the
+    // central's procedure keeps its timeout and the PHY ahead.
+    link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, 0x23], false);
+    assert_eq!(link.abort, None);
+    assert!(matches!(link.phy_request, Request::Requested(_)));
+    assert_eq!(link.phy_status, Some(0x23));
+    #[cfg(feature = "coded-phy")]
+    assert!(link.phy_ahead == ahead);
+    link.service_queries(At(1), &shared);
+    assert!(matches!(shared.take_event(), Some(Event::PhyUpdated { rx: _, status: 0x23, tx: _ })));
+    // A central that never sends its update ends the link 40 s after its
+    // request.
+    let Request::Requested(deadline) = link.phy_request else { return };
+    assert_eq!(deadline, link.last_valid.after(PROCEDURE_TIMEOUT_US));
+    link.start_procedures(At(deadline.0.wrapping_sub(1)), &shared);
+    assert_eq!(link.abort, None);
+    link.start_procedures(deadline, &shared);
+    assert_eq!(link.abort, Some(ERROR_RESPONSE_TIMEOUT));
 }
 
 #[cfg(feature = "_nrf52")]
