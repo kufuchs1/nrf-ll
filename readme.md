@@ -76,6 +76,8 @@ let radio = Radio::new(p.RADIO, p.TIMER1, radio::Ppi::new(p.PPI_CH4, p.PPI_CH5, 
 // RNG interrupt -> nrf_ll::rng::on_interrupt(); the link layer's executor above everything else.
 LINK_LAYER.start(irq::EGU0_SWI0).spawn(link_layer(radio, clock).unwrap());
 
+// Gathers L2CAP PDUs of up to 255 octets: with a TrouBLE packet pool larger than that, use
+// Hci::<{ <DefaultPacketPool as PacketPool>::MTU }>::sized(&SHARED) instead.
 let controller: ExternalController<Hci<'static>, 4> = ExternalController::new(Hci::new(&SHARED));
 let stack = trouble_host::new(controller, &mut resources).set_random_address(address).build();
 ```
@@ -142,16 +144,20 @@ Behaviour worth knowing:
   full, and the central sends it again. The host's read that frees a place in the full queue wakes the link layer,
   which then counts the room again before its next event, so the central's packets are taken there and do not wait
   another interval.
-- **Received data** reaches the host as whole L2CAP PDUs, each in one ACL packet marked as the first of an
-  automatically flushable message: the transport gathers the start and continuation fragments up to the length the
-  PDU's basic header announces, and overwrites its copy once the host read it. A fragment sequence that makes no PDU is
-  dropped and the link goes on: a start while a PDU is gathered drops that PDU, a continuation without a start is
-  dropped, and so is a PDU longer than its header announces, longer than the host takes, or whose fragments came under
-  different keys (next section). The host takes 251 octets with the header, or up to 255, the most `bt-hci`'s
-  `ExternalController` reads, if it announced that much with Host Buffer Size, as TrouBLE does; the transport does not
-  split a PDU for a host that announced less. TrouBLE would end the link on a stray start or continuation (`host.rs`
-  `handle_acl`); Zephyr's host drops them the same way (`conn.c` `bt_acl_recv`). Which channels a PDU may use stays the
-  host's to check.
+- **Received data** reaches the host as whole L2CAP PDUs: the transport gathers the start and continuation fragments
+  up to the length the PDU's basic header announces, then hands the PDU over in ACL packets back to back, the first
+  marked as the first of an automatically flushable message, the rest as its continuations, and overwrites its copy
+  once the host read it. Each packet holds 251 octets, or up to 255, the most `bt-hci`'s `ExternalController` reads,
+  if the host announced that much with Host Buffer Size, as TrouBLE does. `Hci::new` gathers PDUs of up to 255 octets
+  with their header, enough for TrouBLE's default packet pool of 251 octets. **A TrouBLE packet pool larger than 255
+  octets** (`default-packet-pool-mtu-512` or `-1024`, or a pool of its own) lets the ATT MTU and the L2CAP MPS of
+  credit-based channels grow beyond 251 octets: create the transport with that size,
+  `Hci::<{ <DefaultPacketPool as PacketPool>::MTU }>::sized(&SHARED)`, which costs that many octets of RAM, or the
+  longer PDUs are dropped, and an ATT request among them is never answered until the ATT timeout ends the bearer.
+  A fragment sequence that makes no PDU is dropped and the link goes on: a start while a PDU is gathered drops that
+  PDU, a continuation without a start is dropped, and so is a PDU longer than its header announces or than the
+  transport gathers. TrouBLE would end the link on a stray start or continuation (`host.rs` `handle_acl`); Zephyr's
+  host drops them the same way (`conn.c` `bt_acl_recv`). Which channels a PDU may use stays the host's to check.
 - **Handles** count up from 0 to 0x0EFF and wrap, so a command for a link that ended cannot reach the next one.
 - **Masked events** are answered as Zephyr's controller does: a masked Long Term Key Request gets the negative reply,
   a masked Remote Connection Parameter Request is rejected with Unsupported Remote Feature (0x1A). A link whose
@@ -194,8 +200,11 @@ The link layer's security does not depend on the host, and the transport keeps i
 - **Order of data and encryption.** The link layer stamps every received fragment with the key generation it was
   decrypted under: 0 for none, 1 for the key of the first encryption start, one more for each key refresh. The
   transport puts Encryption Change and Encryption Key Refresh Complete exactly between the data received before the
-  (new) key and the data received under it, PDU by PDU: a PDU whose fragments came under different keys is dropped, as
-  no place for the event would part them. A host that checks each request against the encryption state at the point
+  (new) key and the data received under it, PDU by PDU. A PDU whose fragments straddle the encryption start or a key
+  refresh, which the specification allows, as the central finishes only its current LL PDU before it starts the
+  encryption (Core, Vol 6, Part B, 5.1.3.1), counts as data of the earlier key: the event waits until the PDU is
+  complete, or until a start under the new key or the link's end drops it, and the host gets the PDU before the event,
+  as nrf-ble's host took it. A host that checks each request against the encryption state at the point
   it read the request can never take a write that arrived unencrypted, or under a key it has not yet seen confirmed,
   for one under the new key. Data under a key whose event never came, because the link ended first, is dropped.
   TrouBLE checks later: its ATT server checks a request against the link's state when the application handles it, so
@@ -366,7 +375,9 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
 
 - The host is gone; the HCI transport, the key generation on received data and the `embassy-crypto` driver are new.
 - The transport hands the host whole L2CAP PDUs and drops a fragment sequence that makes none, so a stray start or
-  continuation from the central no longer ends the link under TrouBLE; nrf-ble's host dropped such PDUs itself.
+  continuation from the central no longer ends the link under TrouBLE; nrf-ble's host dropped such PDUs itself. It
+  gathers PDUs of up to 255 octets, or of the size `Hci::sized` takes, which a TrouBLE packet pool larger than 255
+  octets needs.
 - A radio start or turnaround armed after its time is a lost packet instead of a wait that never ends, in the
   connection, legacy and extended advertising and the scan response; an answer with different PHYs per direction
   whose start passed is not sent instead of ending the link with Hardware Failure (0x03).

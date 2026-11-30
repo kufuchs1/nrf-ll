@@ -59,6 +59,7 @@ embassy-time-driver = { git = "https://github.com/embassy-rs/embassy", branch = 
 embedded-io-async = "0.7"
 trouble-host = { git = "https://github.com/embassy-rs/trouble", branch = "main", default-features = false, features = [
     "default-packet-pool",
+    "default-packet-pool-mtu-512",
     "extended-advertising",
     "gatt",
     "peripheral",

@@ -19,7 +19,7 @@ extern crate alloc;
 use super::{Hci, READ_MAX, ReadError, SUCCESS, UNKNOWN_CONNECTION};
 use crate::{
     advertiser::Kind,
-    link::{ACL_IN_BUFFERS, AclOut, ConnectionParams, Event, LtkAnswer, Shared},
+    link::{ACL_IN_BUFFERS, ACL_MAX, AclOut, ConnectionParams, Event, LtkAnswer, Shared},
     pdu::{Llid, Peer},
 };
 use alloc::vec::Vec;
@@ -69,6 +69,7 @@ use trouble_host::prelude::{
     Identity,
     IdentityResolvingKey,
     LongTermKey,
+    PacketPool,
     PermissionLevel,
     PhyKind,
     SecurityLevel,
@@ -292,12 +293,21 @@ const ATT_ERROR: u8 = 0x01;
 const ATT_READ_REQUEST: u8 = 0x0A;
 /// ATT Read Response.
 const ATT_READ_RESPONSE: u8 = 0x0B;
+/// ATT Write Request.
+const ATT_WRITE_REQUEST: u8 = 0x12;
+/// ATT error: Write Not Permitted, which `TrouBLE` answers for a write to
+/// a read-only value.
+const ATT_WRITE_NOT_PERMITTED: u8 = 0x03;
 /// ATT error: Insufficient Authentication, which `TrouBLE` answers for an
 /// attribute that needs encryption on a link without it.
 const ATT_INSUFFICIENT_AUTHENTICATION: u8 = 0x05;
-/// The ATT MTU the central asks for: the largest `TrouBLE`'s default packet
-/// pool takes (251 octets less the L2CAP header).
-const MTU: u16 = 247;
+/// The ATT MTU the central asks for: the largest `TrouBLE`'s packet pool
+/// takes ([`POOL`] octets less the L2CAP header), more than one ACL packet
+/// for the host holds.
+const MTU: u16 = 508;
+/// The size of `TrouBLE`'s packet pool, which the transport gathers PDUs
+/// up to.
+const POOL: usize = <DefaultPacketPool as PacketPool>::MTU;
 /// The L2CAP channel of ATT.
 const ATT_CHANNEL: u16 = 0x0004;
 
@@ -543,7 +553,7 @@ impl<'buffer> PacketToHost<'buffer> for Raw {
 /// The transport with a log of what passes through it.
 struct Recorder<'test> {
     /// The transport.
-    hci: &'test Hci<'test>,
+    hci: &'test Hci<'test, POOL>,
     /// The log.
     log: &'test Log,
 }
@@ -724,7 +734,8 @@ const fn read_request(handle: u16) -> [u8; 3] {
 }
 
 /// The central without a bond on its link: the MTU exchange, which the host
-/// answers itself, a malformed fragment sequence, a read of the open value, of
+/// answers itself, a malformed fragment sequence, a refused write longer
+/// than an ACL packet for the host, a read of the open value, of
 /// the long one, which goes out in fragments of up to `ACL_MAX` octets, with a
 /// request that came in two, a refused read of the secret one, and a key
 /// request the host has no key for; then it ends the link.
@@ -738,15 +749,15 @@ fn stranger_central(bench: Bench<'_>) -> impl Future<Output = ()> {
         let mtu = assert_some!(wait_for!(att_out(shared, &mut pdu)).await, "no MTU response");
         assert_eq!(mtu, [ATT_MTU_RESPONSE, mtu_low, mtu_high], "not the MTU asked for");
         // A continuation without a start, a start that the next start cuts
-        // short, a PDU longer than the host takes and one longer than its
-        // header announces: `TrouBLE` ends the link on the first two
+        // short, a PDU longer than the transport gathers and one longer than
+        // its header announces: `TrouBLE` ends the link on the first two
         // (`host.rs` `handle_acl`), the transport drops them all, and the
         // read after them is served.
         let [open_low, open_high] = handles.open.to_le_bytes();
         let malformed: [(Llid, &[u8]); 6] = [
             (Llid::Continuation, &[ATT_READ_REQUEST, open_low, open_high]),
             (Llid::Start, &[3, 0, 4, 0, ATT_READ_REQUEST]),
-            (Llid::Start, &[0x2C, 0x01, 4, 0, ATT_READ_REQUEST]),
+            (Llid::Start, &[0x00, 0x03, 4, 0, ATT_READ_REQUEST]),
             (Llid::Continuation, &[open_low, open_high]),
             (Llid::Start, &[3, 0, 4, 0, ATT_READ_REQUEST, open_low]),
             (Llid::Continuation, &[open_high, 0]),
@@ -757,6 +768,22 @@ fn stranger_central(bench: Bench<'_>) -> impl Future<Output = ()> {
         }
         let drained = wait_for!((shared.acl_room() == ACL_IN_BUFFERS).then_some(())).await;
         assert_some!(drained, "the malformed fragments were not read");
+        // A write of 300 octets, which the MTU allows: an L2CAP PDU longer
+        // than the 255 octets of an ACL packet for the host, which gets it
+        // in two and answers it.
+        let mut write = [ATT_WRITE_REQUEST, open_low, open_high].to_vec();
+        write.resize(303, 0x77);
+        let mut long_pdu = (write.len().saturating_cast::<u16>()).to_le_bytes().to_vec();
+        long_pdu.extend_from_slice(&ATT_CHANNEL.to_le_bytes());
+        long_pdu.extend_from_slice(&write);
+        for (index, fragment) in long_pdu.chunks(ACL_MAX).enumerate() {
+            let llid = if index == 0 { Llid::Start } else { Llid::Continuation };
+            let queued = wait_for!(shared.push_acl_in(llid, fragment, 0).then_some(())).await;
+            assert_some!(queued, "the long write was not queued");
+        }
+        let refused_write = assert_some!(wait_for!(att_out(shared, &mut pdu)).await, "no answer to the long write");
+        let expected_refusal = [ATT_ERROR, ATT_WRITE_REQUEST, open_low, open_high, ATT_WRITE_NOT_PERMITTED];
+        assert_eq!(refused_write, expected_refusal, "the long write was not answered");
         assert!(att_in(shared, &read_request(handles.open), 0, None), "the read was not queued");
         let read = assert_some!(wait_for!(att_out(shared, &mut pdu)).await, "no read response");
         assert_eq!(read, [&[ATT_READ_RESPONSE][..], &OPEN].concat(), "not the open value");
@@ -777,7 +804,7 @@ fn stranger_central(bench: Bench<'_>) -> impl Future<Output = ()> {
 #[test]
 fn trouble_initialises_advertises_serves_gatt_and_encrypts_with_its_bond() {
     let shared = Shared::new();
-    let hci = Hci::new(&shared);
+    let hci = Hci::<POOL>::sized(&shared);
     let (log, seen) = (Mutex::new(RefCell::new(Vec::new())), RefCell::new(Vec::new()));
     let controller: Controller<'_> = ExternalController::new(Recorder { hci: &hci, log: &log });
     let mut resources: HostResources<DefaultPacketPool, 1, 2> = HostResources::new();

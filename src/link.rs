@@ -1983,10 +1983,11 @@ impl<'shared> Link<'shared> {
         Some(planned.resolve())
     }
 
-    /// Waits until an event waits, a received fragment waits if `acl`, or
-    /// the link layer took a fragment for the air or the central
-    /// acknowledged some: what [`crate::hci`] reports next may have changed.
-    pub(crate) async fn output_changed(self, acl: bool) {
+    /// Waits until an event waits if `events`, a received fragment waits if
+    /// `acl`, or the link layer took a fragment for the air, the central
+    /// acknowledged some or the link ended: what [`crate::hci`] reports
+    /// next may have changed.
+    pub(crate) async fn output_changed(self, acl: bool, events: bool) {
         let fragment = async {
             if acl {
                 self.shared.acl_in.ready_to_receive().await;
@@ -1994,7 +1995,13 @@ impl<'shared> Link<'shared> {
                 pending::<()>().await;
             }
         };
-        let event = self.shared.events.ready_to_receive();
+        let event = async {
+            if events {
+                self.shared.events.ready_to_receive().await;
+            } else {
+                pending::<()>().await;
+            }
+        };
         _ = select(select(event, fragment), self.shared.tx_room.wait()).await;
     }
 

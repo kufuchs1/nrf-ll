@@ -313,7 +313,7 @@ impl Params<'_> {
     fn u8(&mut self) -> Result<u8, u8> { self.array::<1>().map(|[octet]| octet) }
 }
 
-impl Hci<'_> {
+impl<const PDU: usize> Hci<'_, PDU> {
     /// Runs a legacy advertising command.
     #[cfg(not(feature = "extended-advertising"))]
     fn advertising(&self, opcode: u16, params: &mut Params<'_>) -> Result<Packet, u8> {
@@ -753,9 +753,9 @@ impl Hci<'_> {
             },
             // No flow control towards the host: only off is accepted.
             SET_FLOW_CONTROL => Ok(done(opcode, if params.u8()? == 0 { SUCCESS } else { UNSUPPORTED })),
-            // The host's ACL packet length bounds the PDUs it gets
-            // (`reassembly::limit`); its packet count is of no use without
-            // flow control towards it.
+            // The host's ACL packet length bounds the packets a PDU goes in
+            // (`reassembly::packet_len`); its packet count is of no use
+            // without flow control towards it.
             HOST_BUFFER_SIZE => {
                 let host_acl = params.u16()?;
                 self.state.lock(|state| state.host_acl = host_acl);

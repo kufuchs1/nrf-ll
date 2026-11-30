@@ -4,8 +4,8 @@
 //! packets with random handles, flags and length fields, while the link
 //! layer's side starts and ends links, receives data and asks for keys.
 //! Nothing may panic; every command gets exactly one Command Complete or
-//! Command Status, which names it, every event parses, and every ACL packet
-//! for the host holds one whole L2CAP PDU.
+//! Command Status, which names it, every event parses, and the ACL packets
+//! for the host hold whole L2CAP PDUs, each in packets back to back.
 
 extern crate alloc;
 
@@ -154,20 +154,33 @@ fn command(rng: &mut Rng, corpus: &[(u16, Vec<u8>)]) -> (u16, Vec<u8>) {
 
 /// Reads every packet that waits for the host: each event must parse, the
 /// Command Complete and Command Status events among them, each allowing one
-/// command packet, must name the opcodes `expected`, and each ACL packet
-/// must hold one whole L2CAP PDU.
+/// command packet, must name the opcodes `expected`, and the ACL packets
+/// must hold whole L2CAP PDUs, each a first packet with its basic header and
+/// the continuations up to the length it announces, back to back and of no
+/// more octets than `ExternalController` reads.
 fn read_all(hci: &Hci<'_>, expected: &[u16]) {
     let mut responses = Vec::new();
+    // Octets still owed of the PDU whose first packet came.
+    let mut owed = 0_usize;
     loop {
         let mut buffer = [0; READ_MAX];
         let Some(result) = poll_once(hci.read::<ControllerToHostPacket<'_>>(&mut buffer)) else { break };
         let packet = assert_ok!(result);
         if let ControllerToHostPacket::Acl(acl) = packet {
             let data = acl.data();
-            let announced = data.first_chunk::<2>().map(|&length| usize::from(u16::from_le_bytes(length)));
-            assert_eq!(announced.map(|len| len.saturating_add(4)), Some(data.len()), "not a whole PDU: {data:?}");
-            assert!(acl.boundary_flag() == AclPacketBoundary::FirstFlushable && data.len() <= PDU_MAX);
+            assert!(!data.is_empty() && data.len() <= HOST_PACKET_MAX, "a packet of {} octets", data.len());
+            if acl.boundary_flag() == AclPacketBoundary::FirstFlushable {
+                assert_eq!(owed, 0, "a PDU cut short");
+                let announced = data.first_chunk::<2>().map(|&length| usize::from(u16::from_le_bytes(length)));
+                let total = assert_some!(announced, "no basic header: {data:?}").saturating_add(4);
+                owed = assert_some!(total.checked_sub(data.len()), "longer than its header announces: {data:?}");
+            } else {
+                assert!(acl.boundary_flag() == AclPacketBoundary::Continuing, "neither first nor continuing");
+                owed = assert_some!(owed.checked_sub(data.len()), "a continuation beyond its PDU: {data:?}");
+            }
+            continue;
         }
+        assert_eq!(owed, 0, "a PDU parted by an event");
         let ControllerToHostPacket::Event(event) = packet else { continue };
         let (code, params) = (event.kind.0, event.data.to_vec());
         assert!(HciEvent::try_from(event).is_ok(), "an event that does not parse: {code:#04X} {params:?}");
@@ -179,6 +192,7 @@ fn read_all(hci: &Hci<'_>, expected: &[u16]) {
             responses.push(assert_some!(opcode, "a malformed response: {code:#04X} {params:?}"));
         }
     }
+    assert_eq!(owed, 0, "a PDU cut short");
     assert_eq!(responses, expected, "the responses");
 }
 

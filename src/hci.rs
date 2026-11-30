@@ -27,19 +27,28 @@
 //!
 //! # Received data
 //!
-//! The host gets each L2CAP PDU whole, in one ACL packet marked as the first
-//! of an automatically flushable message: the transport gathers the
-//! fragments the link layer received, a start and its continuations, up to
-//! the length the PDU's basic header announces. What makes no PDU is
-//! dropped, and the link goes on: a start while a PDU is gathered drops that
-//! PDU, a continuation without a start is dropped, and so is a PDU longer
-//! than its header announces, one longer than the host takes and one whose
-//! fragments came under different keys. The host takes 251 octets with the
-//! header, or up to 255, the most `ExternalController` reads, if it
-//! announced that much with Host Buffer Size, as `TrouBLE` does. `TrouBLE`
-//! would end the link on a stray start or continuation (`host.rs`
-//! `handle_acl`); Zephyr's host drops them as the transport does (`conn.c`
-//! `bt_acl_recv`). Which channels a PDU may use stays the host's to check.
+//! The host gets each L2CAP PDU whole: the transport gathers the fragments
+//! the link layer received, a start and its continuations, up to the length
+//! the PDU's basic header announces, and only then hands the PDU over, in
+//! ACL packets back to back, the first marked as the first of an
+//! automatically flushable message, the rest as its continuations (Core,
+//! Vol 4, Part E, 5.4.2). Each packet holds 251 octets, or up to 255, the
+//! most `ExternalController` reads, if the host announced that much with
+//! Host Buffer Size, as `TrouBLE` does; a PDU of up to that length goes in
+//! one. The transport gathers PDUs of up to [`PDU_DEFAULT`] octets with
+//! their header, or of the size [`Hci::sized`] was given: a host whose
+//! ATT MTU or L2CAP MPS allows more than 251 octets, as `TrouBLE` with a
+//! packet pool of more than 255 octets does, needs a transport of its
+//! pool's size, or the longer PDUs are dropped and an ATT request among
+//! them goes unanswered until the ATT timeout ends the bearer.
+//!
+//! What makes no PDU is dropped, and the link goes on: a start while a PDU
+//! is gathered drops that PDU, a continuation without a start is dropped,
+//! and so is a PDU longer than its header announces or than the transport
+//! gathers. `TrouBLE` would end the link on a stray start or continuation
+//! (`host.rs` `handle_acl`); Zephyr's host drops them as the transport does
+//! (`conn.c` `bt_acl_recv`). Which channels a PDU may use stays the host's
+//! to check.
 //!
 //! # Order and security
 //!
@@ -50,12 +59,16 @@
 //! Encryption Key Refresh Complete exactly between the PDUs received before
 //! the encryption (re)started and the PDUs received under its key. It tells
 //! the two apart by the key generation the link layer stamps on each
-//! fragment ([`crate::link::AclIn::key`]); a PDU whose fragments straddle an
-//! encryption event is dropped, so none mixes data from both sides of it. A
-//! host that checks each request against the encryption state these events
-//! reported when it read the request can therefore never take a write that came
-//! in unencrypted, or under a key it has not yet authenticated, for one under
-//! the new key.
+//! fragment ([`crate::link::AclIn::key`]). A PDU whose fragments straddle an
+//! encryption start or key refresh, which the specification allows, as the
+//! central finishes only its current LL PDU before it starts the encryption
+//! (Core, Vol 6, Part B, 5.1.3.1), counts as data of the earlier key: the
+//! event waits until the PDU is complete, or until a start under the new
+//! key or the link's end drops it, and the host gets the PDU before the
+//! event, as nrf-ble's host took it. A host that checks each request
+//! against the encryption state these events reported when it read the
+//! request can therefore never take a write that came in unencrypted, or
+//! under a key it has not yet authenticated, for one under the new key.
 //!
 //! `TrouBLE` does not check at that point: its receiver queues an ATT
 //! request as it is and takes the Encryption Change at once (`host.rs`
@@ -136,7 +149,14 @@ use embassy_sync::{
 };
 use embedded_io::{Error as IoError, ErrorKind, ErrorType, Write, WriteFmtError};
 use event::{EVENT_MAX, Packet};
-use reassembly::{PDU_MAX, Reassembly};
+use reassembly::{HOST_PACKET_MAX, Reassembly};
+
+/// The longest L2CAP PDU, with its basic header, that [`Hci::new`] gathers.
+///
+/// 255 octets are enough for `TrouBLE`'s packet pools of up to 255 octets,
+/// its default among them. A host with a larger pool takes a transport of
+/// [`Hci::sized`] with its pool's size.
+pub const PDU_DEFAULT: usize = 255;
 
 /// The ACL data header: handle with flags, and length.
 const ACL_HEADER_LEN: usize = 4;
@@ -144,10 +164,13 @@ const ACL_HEADER_LEN: usize = 4;
 /// none longer than an event, or an ACL header with [`ACL_MAX`] octets.
 const PACKET_MAX: usize =
     if EVENT_MAX > ACL_HEADER_LEN.strict_add(ACL_MAX) { EVENT_MAX } else { ACL_HEADER_LEN.strict_add(ACL_MAX) };
-/// Largest packet for the host: an event, or an ACL header with a whole
-/// L2CAP PDU of up to [`PDU_MAX`] octets.
-const READ_MAX: usize =
-    if EVENT_MAX > ACL_HEADER_LEN.strict_add(PDU_MAX) { EVENT_MAX } else { ACL_HEADER_LEN.strict_add(PDU_MAX) };
+/// Largest packet for the host: an event, or an ACL header with
+/// [`HOST_PACKET_MAX`] octets of data.
+const READ_MAX: usize = if EVENT_MAX > ACL_HEADER_LEN.strict_add(HOST_PACKET_MAX) {
+    EVENT_MAX
+} else {
+    ACL_HEADER_LEN.strict_add(HOST_PACKET_MAX)
+};
 /// Largest command the controller takes: LE Set Extended Advertising Data
 /// with an opcode and length (3), its fixed parameters (4) and 251 octets
 /// (Core, Vol 4, Part E, 7.8.54), which Zephyr's controller takes whole
@@ -392,8 +415,8 @@ impl Masks {
     const fn le(self, bit: u64) -> bool { self.page1 & MASK_LE_META != 0 && self.le & bit != 0 }
 }
 
-/// The transport's state.
-struct State {
+/// The transport's state, gathering L2CAP PDUs of up to `PDU` octets.
+struct State<const PDU: usize> {
     /// The advertising data.
     adv_data:    Data,
     /// Whether the host enabled advertising.
@@ -417,7 +440,7 @@ struct State {
     overflow:    bool,
     /// The L2CAP PDU gathered from the received fragments, or a complete
     /// one that waits for the host, possibly for its encryption event.
-    rx:          Reassembly,
+    rx:          Reassembly<PDU>,
     /// The scan response data.
     scan_data:   Data,
     /// The handle of the advertising set, once the host created it.
@@ -428,7 +451,15 @@ struct State {
     stash_event: Option<Event>,
 }
 
-impl State {
+impl<const PDU: usize> State<PDU> {
+    /// Whether an encryption event waits for the rest of a PDU received
+    /// before it: the reader then waits for a fragment, not for the events
+    /// behind that one.
+    const fn holds_event(&self) -> bool {
+        let keys = if let Some(current) = self.link { current.keys } else { 0 };
+        self.stash_event.is_some() && self.rx.gathers(keys)
+    }
+
     /// The state after power-on or a reset.
     const fn new() -> Self {
         Self {
@@ -450,18 +481,21 @@ impl State {
     }
 
     /// Takes a fragment received on the link towards the PDU it belongs to.
-    fn take(&mut self, acl: &AclIn) { self.rx.push(acl, reassembly::limit(self.host_acl)); }
+    fn take(&mut self, acl: &AclIn) { self.rx.push(acl); }
 }
 
 /// What the transport reports next.
 enum Output {
-    /// The complete PDU in [`State::rx`] for the link with the handle.
+    /// The next packet of the complete PDU in [`State::rx`] for the link
+    /// with the handle.
     Acl(u16),
     /// An event.
     Event(Packet),
 }
 
-/// The link layer as an HCI controller: see the module documentation.
+/// The link layer as an HCI controller: see the module documentation. It
+/// gathers L2CAP PDUs of up to `PDU` octets with their basic header for the
+/// host, [`PDU_DEFAULT`] unless created with [`Hci::sized`].
 ///
 /// Its state sits behind Embassy's `PanicRawMutex`, which holds no
 /// interrupts off: the transport copies advertising data and received
@@ -469,19 +503,30 @@ enum Output {
 /// interrupt. It is used from thread mode, or from one executor; a lock
 /// taken again from inside its own lock, or from an interrupt that preempts
 /// it, panics.
-pub struct Hci<'shared> {
+pub struct Hci<'shared, const PDU: usize = PDU_DEFAULT> {
     /// The link API.
     link:      Link<'shared>,
     /// Command Complete and Command Status events for the host.
     responses: Channel<PanicRawMutex, Packet, 2>,
     /// The transport's state.
-    state:     Mutex<PanicRawMutex, State>,
+    state:     Mutex<PanicRawMutex, State<PDU>>,
     /// A command's response or an event of the transport's own waits: wakes
     /// the reader, which otherwise waits only on the link layer.
     written:   Signal<PanicRawMutex, ()>,
 }
 
 impl<'shared> Hci<'shared> {
+    /// Creates the transport on the link layer's shared state, gathering
+    /// L2CAP PDUs of up to [`PDU_DEFAULT`] octets for the host.
+    ///
+    /// The link layer task runs on the same [`Shared`]. A firmware creates
+    /// one transport: it is the link layer's only reader.
+    #[inline]
+    #[must_use = "the transport is only created"]
+    pub fn new(shared: &'shared Shared) -> Self { Self::sized(shared) }
+}
+
+impl<'shared, const PDU: usize> Hci<'shared, PDU> {
     /// High duty cycle directed advertising ended without a connection: the
     /// connection complete event with Advertising Timeout, or with extended
     /// advertising the set's end.
@@ -664,18 +709,10 @@ impl<'shared> Hci<'shared> {
         }
     }
 
-    /// Creates the transport on the link layer's shared state.
-    ///
-    /// The link layer task runs on the same [`Shared`]. A firmware creates
-    /// one transport: it is the link layer's only reader.
-    #[inline]
-    #[must_use = "the transport is only created"]
-    pub fn new(shared: &'shared Shared) -> Self {
-        let link = Link::new(shared);
-        // A central's connection parameter requests go to the host, which
-        // answers them, or has them rejected by masking their event.
-        link.set_host_decides_params(true);
-        Self { link, responses: Channel::new(), state: Mutex::new(State::new()), written: Signal::new() }
+    /// Whether the link the host knows of still runs.
+    fn link_runs(&self) -> bool {
+        let epoch = self.link.info().map(|info| info.epoch);
+        self.state.lock(|state| state.link.is_some_and(|current| Some(current.epoch) == epoch))
     }
 
     /// The next PDU or event in the order the module documentation gives, if
@@ -705,14 +742,27 @@ impl<'shared> Hci<'shared> {
                     // Data received before the encryption event, under the
                     // previous key or none, goes first: the fragments that
                     // wait are gathered until one completes a PDU or none is
-                    // left. A PDU still incomplete then cannot be completed
-                    // under the new key.
+                    // left.
                     if let Some(acl) = self.link.try_acl() {
                         self.state.lock(|state| {
                             state.take(&acl);
                             state.stash_event = Some(next);
                         });
                         continue;
+                    }
+                    // A PDU it started is still gathered: the central
+                    // finishes only its current LL PDU before it starts the
+                    // encryption (Core, Vol 6, Part B, 5.1.3.1 and 5.1.3.2)
+                    // and sends the rest under the new key. The event waits
+                    // for it, so the host gets the PDU whole before it, as
+                    // data of the earlier key. A link that ended sends no
+                    // more: its PDU is dropped.
+                    if self.state.lock(|state| state.rx.gathers(state.link.map_or(0, |current| current.keys))) {
+                        if self.link_runs() {
+                            self.state.lock(|state| state.stash_event = Some(next));
+                            return None;
+                        }
+                        self.state.lock(|state| state.rx.clear());
                     }
                 }
                 self.state.lock(|state| {
@@ -737,8 +787,7 @@ impl<'shared> Hci<'shared> {
                 // key: the PDU and the rest of the link's data are dropped,
                 // so the link layer, which reports the end only once the
                 // host read all data, is never held up.
-                let epoch = self.link.info().map(|info| info.epoch);
-                if self.state.lock(|state| state.link.is_some_and(|current| Some(current.epoch) == epoch)) {
+                if self.link_runs() {
                     return None;
                 }
                 self.state.lock(|state| state.rx.clear());
@@ -788,6 +837,23 @@ impl<'shared> Hci<'shared> {
         while self.responses.try_receive().is_ok() {}
     }
 
+    /// Creates the transport on the link layer's shared state, gathering
+    /// L2CAP PDUs of up to `PDU` octets with their basic header for the
+    /// host: at least the host's largest, which for `TrouBLE` is its packet
+    /// pool's size (`PacketPool::MTU`). A longer PDU is dropped.
+    ///
+    /// The link layer task runs on the same [`Shared`]. A firmware creates
+    /// one transport: it is the link layer's only reader.
+    #[inline]
+    #[must_use = "the transport is only created"]
+    pub fn sized(shared: &'shared Shared) -> Self {
+        let link = Link::new(shared);
+        // A central's connection parameter requests go to the host, which
+        // answers them, or has them rejected by masking their event.
+        link.set_host_decides_params(true);
+        Self { link, responses: Channel::new(), state: Mutex::new(State::new()), written: Signal::new() }
+    }
+
     /// Takes one ACL packet from the host: the fragment goes to the link
     /// layer for the link the handle names. A packet for a link that ended,
     /// or of a length the controller did not announce, is dropped.
@@ -812,11 +878,11 @@ impl<'shared> Hci<'shared> {
     }
 }
 
-impl ErrorType for Hci<'_> {
+impl<const PDU: usize> ErrorType for Hci<'_, PDU> {
     type Error = ReadError;
 }
 
-impl Transport for Hci<'_> {
+impl<const PDU: usize> Transport for Hci<'_, PDU> {
     #[inline]
     async fn read<'buffer, P>(&self, rx: &'buffer mut [u8]) -> Result<P, Self::Error>
     where
@@ -826,8 +892,12 @@ impl Transport for Hci<'_> {
             if let Some(next) = self.next_output() {
                 break next;
             }
-            let acl = self.state.lock(|state| !state.rx.is_complete());
-            _ = select(self.link.output_changed(acl), self.written.wait()).await;
+            // An encryption event that waits for the rest of a PDU must not
+            // wake the reader for the events queued behind it: it waits for
+            // that fragment, or for the link's end, which frees the room
+            // towards the air.
+            let (acl, events) = self.state.lock(|state| (!state.rx.is_complete(), !state.holds_event()));
+            _ = select(self.link.output_changed(acl, events), self.written.wait()).await;
         };
         let mut bytes = [0_u8; READ_MAX];
         let (kind, len) = match output {
@@ -837,21 +907,25 @@ impl Transport for Hci<'_> {
                 (PacketKind::Event, octets.len())
             },
             Output::Acl(handle) => {
-                // The whole PDU in one packet: the first of an automatically
-                // flushable message, as the link layer receives no other.
-                let [first, second] = (handle | (PB_FIRST_FLUSHABLE << 12_u16)).to_le_bytes();
+                // The PDU's first packet starts an automatically flushable
+                // message, as the link layer receives no other; the rest
+                // continue it.
                 let end = self.state.lock(|state| {
-                    let pdu = state.rx.pdu().unwrap_or_default();
-                    let [low, high] = pdu.len().saturating_cast::<u16>().to_le_bytes();
-                    let packet_end = ACL_HEADER_LEN.saturating_add(pdu.len());
+                    let (start, octets) = state.rx.next_packet(state.host_acl).unwrap_or_default();
+                    let boundary = if start { PB_FIRST_FLUSHABLE } else { PB_CONTINUING };
+                    let [first, second] = (handle | (boundary << 12_u16)).to_le_bytes();
+                    let [low, high] = octets.len().saturating_cast::<u16>().to_le_bytes();
+                    let packet_end = ACL_HEADER_LEN.saturating_add(octets.len());
                     if let Some((head, body)) =
                         bytes.get_mut(..packet_end).and_then(|target| target.split_first_chunk_mut::<ACL_HEADER_LEN>())
                     {
                         *head = [first, second, low, high];
-                        body.copy_from_slice(pdu);
+                        body.copy_from_slice(octets);
                     }
-                    // Handed over: the gathered copy is overwritten.
-                    state.rx.clear();
+                    // Handed over: once the last packet is, the gathered
+                    // copy is overwritten.
+                    let handed = octets.len();
+                    state.rx.handed(handed);
                     packet_end
                 });
                 (PacketKind::AclData, end)
