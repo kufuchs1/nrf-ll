@@ -6,7 +6,16 @@
 //! stay with the connection (`Connection::handle_encryption` and
 //! `Connection::drive_encryption`), whose methods live in one file.
 
-use super::{OP_ENC_REQ, OP_ENC_RSP, OP_PAUSE_ENC_RSP, OP_START_ENC_RSP, OP_TERMINATE_IND, entropy::Material};
+use super::{
+    ERROR_MIC_FAILURE,
+    ERROR_PDU_NOT_ALLOWED,
+    OP_ENC_REQ,
+    OP_ENC_RSP,
+    OP_PAUSE_ENC_RSP,
+    OP_START_ENC_RSP,
+    OP_TERMINATE_IND,
+    entropy::Material,
+};
 use crate::{
     crypto::{self, CONFIG_LEN, SCRATCH_LEN},
     pdu::field,
@@ -74,10 +83,12 @@ impl Phase {
     /// or pauses, the central may only take the procedure on or end the link
     /// (Core, Vol 6, Part B, 5.1.3), for the first start as for a key
     /// refresh, also while the host looks up the key. Any other answer would
-    /// be queued in front of the next step. The connection takes one more
-    /// PDU, which the opcode alone does not tell apart: an `LL_UNKNOWN_RSP`
-    /// that names the PDU of a procedure of ours still waiting for its
-    /// answer, and ends it (`Connection::unknown_to_ours`).
+    /// be queued in front of the next step, and the link ends with
+    /// [`Self::refusal`]. The connection takes one more PDU, which the opcode
+    /// alone does not tell apart: in the phases
+    /// [`Encryption::takes_unknown_response`] names, an `LL_UNKNOWN_RSP` that
+    /// names the PDU of a procedure of ours still waiting for its answer, and
+    /// ends it (`Connection::unknown_to_ours`).
     pub(super) const fn control_rule(self, code: u8) -> (bool, bool) {
         match self {
             Self::AwaitingEntropy(_) | Self::AwaitingKey(..) => (code == OP_TERMINATE_IND, false),
@@ -92,6 +103,13 @@ impl Phase {
 
     /// Whether no encryption procedure runs.
     pub(super) const fn is_idle(self) -> bool { matches!(self, Self::Encrypted | Self::Plain) }
+
+    /// Error code with which a PDU of the central this phase refuses ends
+    /// the link. While encryption starts or pauses, any PDU the procedure
+    /// does not expect is MIC Failure (Core, Vol 6, Part B, 5.1.3.1 and
+    /// 5.1.3.2), as in Zephyr's `llcp_rp_enc_rx`; otherwise the PDU is not
+    /// allowed.
+    pub(super) const fn refusal(self) -> u8 { if self.is_idle() { ERROR_PDU_NOT_ALLOWED } else { ERROR_MIC_FAILURE } }
 
     /// Whether received packets are encrypted: once our start request was
     /// sent, until our pause response was sent.
@@ -187,6 +205,21 @@ impl Encryption {
         self.iv[..4].copy_from_slice(&central_iv);
         self.phase = Phase::AwaitingEntropy(KeyLookup { ediv, rand });
         true
+    }
+
+    /// Whether an `LL_UNKNOWN_RSP` of the central, `encrypted` or not, may
+    /// end a procedure of ours in this phase although the encryption
+    /// procedure does not expect it: once our `LL_ENC_RSP` is queued, until
+    /// the central's `LL_START_ENC_RSP`, where the Peripheral can receive one
+    /// and should not disconnect (Core, Vol 6, Part B, 5.1.3.1). On a link
+    /// that was encrypted before, only an encrypted one: a key refresh runs
+    /// plain until our `LL_START_ENC_REQ`, and a plain, unauthenticated PDU
+    /// must not end what was asked under encryption, such as the data length
+    /// or the PHY of the whole link. The first start of a link that never
+    /// was encrypted takes plain ones as well.
+    pub(super) const fn takes_unknown_response(&self, encrypted: bool) -> bool {
+        matches!(self.phase, Phase::AwaitingKey(..) | Phase::Starting | Phase::AwaitingStartResponse)
+            && (encrypted || matches!(self.procedure, Procedure::First))
     }
 
     /// Forgets the keys, the IVs and the session key diversifier of the
