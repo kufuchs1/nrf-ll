@@ -4,9 +4,11 @@
 //! answer the radio meanwhile. A flash owner asks the link layer to park
 //! between two radio events, before it advertises or listens again, and
 //! releases it when done. A connection survives the pause: its events that
-//! pass meanwhile are skipped, as with peripheral latency. Every sleep of the
-//! link layer ends for a request, also the one between two advertising
-//! events, which then goes on to the same event.
+//! pass meanwhile are skipped, as with peripheral latency. The idle wait, the
+//! sleep between two advertising events, which then goes on to the same
+//! event, and a connection's sleep over the events it skips for peripheral
+//! latency end for a request. Otherwise a connection serves it after its next
+//! event, at most one connection interval later.
 //!
 //! Both sides change the request and the parked state together in a
 //! critical section, so a request that is cancelled at any point, or followed

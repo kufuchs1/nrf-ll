@@ -314,11 +314,12 @@ host side.
   events after a payload in either direction, and not while the host holds it off. After an event in which it heard
   nothing, the link layer listens at every event until it hears the central again, as Zephyr does.
 - **Flash writes** run between two radio events: `maintenance::acquire` parks the radio, as the CPU stops while
-  the NVMC writes or erases, and the guard it returns releases it. Every sleep of the link layer ends for a request,
-  the idle wait, the connection's and the one between two advertising events; the last serves it and sleeps on to
-  the same event, so the advertising interval and the 1.28 s of high duty cycle directed advertising hold however
-  often flash is written. Connection events that pass meanwhile are skipped, as with peripheral latency, and the
-  progress deadline of `health` is armed again after each pause.
+  the NVMC writes or erases, and the guard it returns releases it. The idle wait, the sleep between two advertising
+  events and a connection's sleep over events it skips for peripheral latency end for a request; the sleep between
+  advertising events serves it and sleeps on to the same event, so the advertising interval and the 1.28 s of high
+  duty cycle directed advertising hold however often flash is written. Otherwise a connection serves the request
+  after its next event, at most one connection interval later. Connection events that pass meanwhile are skipped, as
+  with peripheral latency, and the progress deadline of `health` is armed again after each pause.
 - **Encryption:** AES-CCM, key refresh without disconnection, and the rules above.
 - **Data length extension** (`data-length`, nRF52 only): payloads of up to 251 octets each way.
 - **LE 2M** on the nRF52 chips, **LE Coded** on the nRF52833 with `coded-phy`.
