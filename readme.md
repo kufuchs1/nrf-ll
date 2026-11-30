@@ -205,7 +205,7 @@ host side.
 - **Encryption:** AES-CCM, key refresh without disconnection, and the rules above.
 - **Data length extension** (`data-length`, nRF52 only): payloads of up to 251 octets each way.
 - **LE 2M** on the nRF52 chips, **LE Coded** on the nRF52833 with `coded-phy`.
-- **LE power control:** the transmit power follows the link between -20 dBm (-40 dBm on the nRF52833) and +4 dBm,
+- **LE power control:** the transmit power follows the link between -40 dBm (-20 dBm on the nRF51) and +4 dBm,
   and the central may ask for other levels and learns of changes. The nRF52833 can raise the ceiling to +8 dBm.
 - **Counters** of the current or last link: events, missed and skipped events, CRC errors, retransmissions, late
   crystal starts and late radio starts, and the largest anchor drift.
@@ -227,7 +227,10 @@ Each is off by default:
 
 ## The chips
 
-**nRF52832.** The reference: it shares its code with the nRF52833 ([`src/chip/nrf52.rs`](src/chip/nrf52.rs)).
+**nRF52832.** The reference: it shares its code with the nRF52833 ([`src/chip/nrf52.rs`](src/chip/nrf52.rs)). Every
+revision is covered: revision 1 gets the workaround for anomalies 102, 106 and 107 that Zephyr's `hal_radio_reset`
+writes, the later revisions the anomaly 182 bit that enables their silicon fix
+([`src/chip/nrf52832.rs`](src/chip/nrf52832.rs)).
 
 **nRF52833.** Same code, with its own errata handling, turnaround timing from Zephyr's `radio_nrf52833.h`, a receiver
 ready allowance of 100 µs on LE 2M, a longer crystal debounce and transmit power up to +8 dBm with

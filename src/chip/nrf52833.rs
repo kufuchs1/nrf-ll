@@ -25,7 +25,7 @@
 //!
 //! - **182** ("RADIO: Fixes for anomalies #102, #106, and #107 do not take
 //!   effect", nrfx `system_nrf52.c`), **102**, **106** and **107**: nRF52832
-//!   only. [`ANOMALY_182`] is `None`, so [`super::radio_trim`] writes nothing
+//!   only. [`RADIO_FIX`] is `None`, so [`super::radio_trim`] writes nothing
 //!   here, as Zephyr's `hal_radio_reset` for this chip ("Nothing to be done for
 //!   this target").
 //! - **192** (the RC oscillator after a calibration, nrfx
@@ -78,6 +78,7 @@
 //! - Not in the errata document of Revision 2: 236, which nrfx has for the
 //!   first revision alone, and 250 and 259, which nrfx lists for the nRF52833.
 
+use super::RadioFix;
 use crate::radio::Phy;
 #[cfg(feature = "defmt")]
 use core::ptr::{read_volatile, with_exposed_provenance};
@@ -88,10 +89,11 @@ use embassy_nrf::pac::RADIO;
 #[cfg(feature = "defmt")]
 const ANOMALY_246: usize = 0x4007_AC84;
 
-/// No fix for anomaly 182: it and the anomalies 102, 106 and 107 it covers
-/// are nRF52832 errata, and the register its fix writes is not documented
-/// for the nRF52833.
-pub const ANOMALY_182: Option<(usize, u32)> = None;
+/// No radio fix on any revision: anomaly 182 and the anomalies 102, 106 and
+/// 107 it covers are nRF52832 errata, and the registers their fixes write
+/// are not documented for the nRF52833. Zephyr's `hal_radio_reset` for this
+/// chip (`radio_nrf52833.h`) writes nothing either.
+pub const RADIO_FIX: Option<RadioFix> = None;
 /// No workaround for anomaly 192: it is an nRF52832 erratum, and the
 /// register its workaround writes is not documented for the nRF52833.
 pub const ANOMALY_192: Option<usize> = None;
@@ -236,13 +238,13 @@ pub const fn tx_ready_ns(phy: Phy) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ANOMALY_182, ANOMALY_192, LEVELS_DBM};
+    use super::{ANOMALY_192, LEVELS_DBM, RADIO_FIX};
     use crate::{chip::txpower, radio::Phy};
     use embassy_nrf::pac::radio::vals::Txpower;
 
     #[test]
     fn no_nrf52832_workaround_writes_an_undocumented_register() {
-        assert!(ANOMALY_182.is_none());
+        assert!(RADIO_FIX.is_none());
         assert!(ANOMALY_192.is_none());
     }
 

@@ -1,21 +1,29 @@
-//! What the nRF52832 alone needs: the registers of the workarounds of
-//! anomalies 182 and 192, which its product specification does not
+//! What the nRF52832 alone needs: the radio fix of its revision (anomalies
+//! 102, 106 and 107 on revision 1, 182 on the later ones) and the workaround
+//! of anomaly 192, whose registers its product specification does not
 //! document, the turnaround timing of Zephyr's Nordic HAL for this chip, its
 //! transmit power levels and its 8-bit TIFS register.
 
+use super::RadioFix;
 use crate::radio::Phy;
 use embassy_nrf::pac::RADIO;
 
-/// Register holding the enable bit for the fixes of anomalies 102, 106 and
-/// 107 (anomaly 182), and that bit.
-pub const ANOMALY_182: Option<(usize, u32)> = Some((0x4000_173C, 1_u32.strict_shl(10)));
 /// Register of the workaround for nRF52832 anomaly 192: the RC oscillator's
 /// frequency can be off by more than 500 ppm after a calibration during
 /// which the CPU slept.
 pub const ANOMALY_192: Option<usize> = Some(0x4000_0C34);
-/// Transmit power levels in dBm, lowest first: the radio's levels from
-/// -20 dBm up.
-pub const LEVELS_DBM: [i8; 8] = [-20, -16, -12, -8, -4, 0, 3, 4];
+/// Transmit power levels in dBm, lowest first: every TXPOWER setting of the
+/// nRF52832 PAC, -40 dBm and -20 to +4 dBm, but for -30 dBm, which the PAC
+/// marks as deprecated and documents as -40 dBm. Zephyr's
+/// `hal_radio_tx_power_floor` for this chip (`radio_nrf52832.h`) skips it
+/// too, and its `hal_radio_tx_power_min_get` gives -40 dBm.
+pub const LEVELS_DBM: [i8; 9] = [-40, -20, -16, -12, -8, -4, 0, 3, 4];
+/// The radio fix by revision, which [`super::radio_trim`] applies once the
+/// radio is powered ([`radio_fix`]).
+pub const RADIO_FIX: Option<RadioFix> = Some(radio_fix);
+/// nrfx's revision code ([`super::REVISION`]) of revision 1, the only one
+/// with anomalies 102, 106 and 107 and the only one without anomaly 182.
+const REVISION_1: u32 = 0x03;
 
 /// No HFXO debounce register: the nRF52832's crystal reports its start
 /// after a time the chip fixes.
@@ -25,6 +33,26 @@ pub const HFXO_DEBOUNCE: Option<(usize, u32)> = None;
 /// debounce register nor its anomaly 246.
 #[cfg(feature = "defmt")]
 pub const fn log_registers() {}
+
+/// The radio fix of the revision `revision` (nrfx's code,
+/// [`super::REVISION`]): the register, the bits to clear and the bits to set.
+///
+/// - Revision 1 (code 0x03): the workaround for anomalies 102 (PAYLOAD and END
+///   may not come after ADDRESS), 106 (a higher CRC error rate for some access
+///   addresses) and 107 (an immediate address match for access addresses whose
+///   most significant bits are 0x00): bit 0 of `0x4000_1774` cleared and bit 24
+///   set, as Zephyr's `hal_radio_reset` (`radio_nrf52832.h`) writes it, gated
+///   on `nrf52_errata_102`, `_106` or `_107`.
+/// - Every later revision: the silicon fixes those anomalies, but anomaly 182
+///   ("Fixes for anomalies #102, #106, and #107 do not take effect") leaves the
+///   fix off until bit 10 of `0x4000_173C` is set, which nrfx's `SystemInit`
+///   (`system_nrf52.c`) does, gated on `nrf52_errata_182`. No `SystemInit` runs
+///   under Embassy, and embassy-nrf writes neither register.
+#[inline]
+#[must_use = "the fix is only chosen"]
+const fn radio_fix(revision: u32) -> (usize, u32, u32) {
+    if revision == REVISION_1 { (0x4000_1774, 1, 0x0100_0000) } else { (0x4000_173C, 0, 1_u32.strict_shl(10)) }
+}
 
 /// Time in ns from RXEN until the receiver is ready on `phy`, with the fast
 /// ramp-up: 40 us on LE 1M and LE 2M, the fast ramp-up of the product
@@ -74,9 +102,20 @@ pub const fn tx_ready_ns(phy: Phy) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::LEVELS_DBM;
+    use super::{LEVELS_DBM, REVISION_1, radio_fix};
     use crate::{chip::txpower, radio::Phy};
     use embassy_nrf::pac::radio::vals::Txpower;
+
+    /// Zephyr's workaround on revision 1, the anomaly 182 enable bit on the
+    /// revisions after it (nrfx codes 0x04 and 0x05, and later ones, as nrfx's
+    /// `nrf52_errata_182` defaults to true).
+    #[test]
+    fn revision_1_gets_the_102_106_107_workaround_and_later_ones_the_182_fix() {
+        assert_eq!(radio_fix(REVISION_1), (0x4000_1774, 0x01, 0x0100_0000));
+        for revision in [0x04, 0x05, 0x06] {
+            assert_eq!(radio_fix(revision), (0x4000_173C, 0, 0x400));
+        }
+    }
 
     #[test]
     fn turnaround_offsets_match_nrf52832_hal_timing_vectors() {
@@ -95,6 +134,7 @@ mod tests {
     #[test]
     fn every_level_is_a_txpower_setting_of_the_pac() {
         let settings = [
+            Txpower::Neg40dBm,
             Txpower::Neg20dBm,
             Txpower::Neg16dBm,
             Txpower::Neg12dBm,

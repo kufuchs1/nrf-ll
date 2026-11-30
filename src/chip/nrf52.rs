@@ -3,8 +3,8 @@
 //! RAM priorities, which both chips share.
 //!
 //! Where the chips differ, the module of the chip built for (`variant`)
-//! holds what differs, and the functions here apply it: the registers of
-//! the errata workarounds, the radio's turnaround timing, the transmit power
+//! holds what differs, and the functions here apply it: the errata
+//! workarounds, the radio's turnaround timing, the transmit power
 //! levels and the width of the TIFS register.
 //!
 //! The nRF52833 PAC has fields and registers the nRF52832 lacks in the
@@ -55,7 +55,7 @@ use crate::{
     clock::RC_PPM,
     radio::{LENGTH_BITS, Phy},
 };
-use core::ptr::{read_volatile, with_exposed_provenance_mut, write_volatile};
+use core::ptr::{read_volatile, with_exposed_provenance, with_exposed_provenance_mut, write_volatile};
 #[cfg(feature = "defmt")]
 use embassy_nrf::pac::FICR;
 #[cfg(feature = "coded-phy")]
@@ -100,6 +100,10 @@ const AMLI_RAMPRI: [(usize, u32); 14] = [
     (0x4000_0E30, u32::MAX), // PDM
     (0x4000_0E34, u32::MAX), // PWM
 ];
+/// FICR word that nrfx's errata checks read as `var2`, the revision code,
+/// on every nRF52 chip (`nrf52_erratas.h`; `var1` at `0x1000_0130` is the
+/// part): [`variant::RADIO_FIX`] chooses by it.
+const REVISION: usize = 0x1000_0134;
 /// Time the high frequency crystal gets to start before TIMER0 restarts, at
 /// first: the nRF52832's 32 MHz crystal typically starts in about 360 us.
 /// The nRF52833 starts the same way, from the same lead; its crystal's start
@@ -154,6 +158,10 @@ pub const TX_CHAIN_NS: u32 = 600;
 /// CCM scratch space for every value of an untrusted eight-bit length field:
 /// RADIO MAXLEN bounds radio DMA but does not rewrite that field for the CCM.
 pub const SCRATCH_LEN: usize = 16_usize.strict_add(255);
+
+/// A radio fix by revision ([`radio_trim`]): from nrfx's revision code
+/// ([`REVISION`]), the register, the bits to clear and the bits to set.
+pub type RadioFix = fn(u32) -> (usize, u32, u32);
 
 /// Sets the CCM mode for a packet on `phy`, in the extended length mode.
 #[cfg_attr(
@@ -251,17 +259,24 @@ pub fn log_identity() {
     variant::log_registers();
 }
 
-/// Applies the fix for anomaly 182, which covers anomalies 102, 106 and 107,
-/// after the radio was powered, on the chip it concerns: the nRF52832, not
-/// the nRF52833 ([`variant::ANOMALY_182`]).
+/// Applies, after the radio was powered, the radio fix of the chip built for
+/// and its revision ([`variant::RADIO_FIX`]): on the nRF52832 the workaround
+/// for anomalies 102, 106 and 107 on revision 1 and the anomaly 182 enable
+/// bit on the later revisions, on the nRF52833 nothing. The radio loses it
+/// whenever it is powered down.
 #[inline]
 pub fn radio_trim() {
-    let Some((address, bit)) = variant::ANOMALY_182 else { return };
+    let Some(fix) = variant::RADIO_FIX else { return };
+    // SAFETY: a word-aligned FICR word, which nrfx reads for its errata
+    // checks on every nRF52 chip.
+    let revision = unsafe { read_volatile(with_exposed_provenance::<u32>(REVISION)) };
+    let (address, clear, set) = fix(revision);
     let register = with_exposed_provenance_mut::<u32>(address);
-    // SAFETY: the anomaly 182 register is a word-aligned RADIO register.
+    // SAFETY: a word-aligned RADIO register, which Nordic documents for the
+    // workaround of anomalies 102, 106 and 107 or the fix of anomaly 182.
     let value = unsafe { read_volatile(register) };
-    // SAFETY: Nordic documents this write for the anomaly 182 fix.
-    unsafe { write_volatile(register, value | bit) }
+    // SAFETY: as for the read; Nordic documents this write.
+    unsafe { write_volatile(register, (value & !clear) | set) }
 }
 
 /// Gives the radio and the CCM the highest priority on every RAM block and

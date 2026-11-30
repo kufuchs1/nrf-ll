@@ -3030,8 +3030,9 @@ impl Connection {
     /// central recovers from, and never echoes the received packet. Within
     /// the interframe space nothing writes to the buffer the radio points
     /// at but that header byte, nothing copies, seals or searches a queue,
-    /// and nothing asks the host; the received packet is stashed, and the
-    /// signal strength and the counters are taken, once the answer is in
+    /// and nothing asks the host; the signal strength is read before the
+    /// decision, while it is still the central's packet's, and the received
+    /// packet is stashed and the counters are taken once the answer is in
     /// place. A function of its own, outside the event loop's future, so
     /// its cycles can be counted on the firmware's ELF.
     #[inline(never)]
@@ -3046,6 +3047,13 @@ impl Connection {
         // The decryption of the packet started at its access address; the
         // CCM must not start again at ours.
         crypto::disarm();
+        // The signal strength of the central's packet, taken before our
+        // answer can start: on the nRF52 the access address of our own packet
+        // starts another sample (`switch_timer::arm` keeps the RSSI shortcuts
+        // on), which a late answer would otherwise read in its place. Zephyr
+        // reads `radio_rssi_is_ready` at the top of `isr_rx` too
+        // (`lll_conn.c`).
+        let rssi = radio.rssi();
         let [header, len, ..] = rx.0;
         let encrypted = self.encryption.phase.rx_on() && len != 0;
         let packet = if radio.crc_ok() && (!encrypted || self.encryption.armed) {
@@ -3093,7 +3101,6 @@ impl Connection {
             // it cannot run on into the next seal.
             crypto::stop();
         }
-        let rssi = radio.rssi();
         self.reception.heard(self.phy, rssi);
         self.after_answer(decision, rx, (rssi, late, answer_us), shared);
         if !sent {
