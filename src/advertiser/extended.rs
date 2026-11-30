@@ -27,7 +27,7 @@
 //! armed is skipped: a late primary costs that channel, while the others
 //! keep their times and their pointers stay right; a late auxiliary packet
 //! ends the event. So does a start whose compare does not come although it
-//! was ahead when armed, which [`Clock::wait_started`] gives up on, and a
+//! was ahead when armed, which `Clock::wait_started` gives up on, and a
 //! turnaround to the request's reception that does not come or was set
 //! after the `AUX_ADV_IND` ended. The counters count these, and the
 //! connection requests decided late: their answer's pointer came after the
