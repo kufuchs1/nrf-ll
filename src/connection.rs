@@ -1174,6 +1174,13 @@ impl Connection {
         if let Some((phy, instant)) = self.phy_update
             && instant == self.counter
         {
+            // The anchor is the central's access address event, which comes
+            // `address_offset_us` after its packet's start on the PHY it is
+            // received on: 16 us earlier on LE 2M than on LE 1M, 336 us later
+            // on LE Coded. Zephyr expects it per the event's PHY
+            // (`addr_us_get(lll->periph.phy_rx_event)` in `lll_conn.c`).
+            self.anchor =
+                self.anchor.before(Micros(self.phy.address_offset_us())).after(Micros(phy.address_offset_us()));
             #[cfg(feature = "coded-phy")]
             self.follow_phys(phy);
             self.phy = phy;
@@ -2053,16 +2060,12 @@ impl Connection {
     }
 
     /// Takes the PHYs of an update at its instant, receiving on `receive`
-    /// from now on and sending on [`Self::next_tx_phy`]: moves the anchor,
-    /// the time of the central's access address event, which comes 336 us
-    /// later after its packet's start on LE Coded than on LE 1M, sets the
-    /// least effective time of each direction for its PHY, and ends the
+    /// from now on and sending on [`Self::next_tx_phy`]: sets the least
+    /// effective time of each direction for its PHY, and ends the
     /// procedure's hold on the PDUs' length ([`Self::phy_ahead`]).
     #[cfg(feature = "coded-phy")]
     const fn follow_phys(&mut self, receive: Phy) {
         self.phy_ahead = None;
-        self.anchor =
-            self.anchor.before(Micros(self.phy.address_offset_us())).after(Micros(receive.address_offset_us()));
         self.length.time_floor = [time_floor(self.next_tx_phy), time_floor(receive)];
     }
 
@@ -2682,7 +2685,16 @@ impl Connection {
             rssi
         );
         if let Expect::Window { start, size } = self.expect {
-            self.expect = Expect::Window { start: start.after(self.interval), size };
+            let next = start.after(self.interval);
+            // Six transmit windows, events 0 to 5, are listened at before the
+            // link fails to establish, as Zephyr counts them down
+            // (`connect_expire` in `ull_conn.c`): a window from the deadline
+            // on is not (Core, Vol 6, Part B, 4.5.2). The deadline itself is
+            // only checked between events, after the next window opened.
+            if self.establishment_deadline.is_some_and(|deadline| deadline.reached_by(next)) {
+                self.abort = Some(ERROR_FAILED_TO_ESTABLISH);
+            }
+            self.expect = Expect::Window { start: next, size };
         }
     }
 

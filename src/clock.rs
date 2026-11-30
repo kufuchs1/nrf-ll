@@ -49,6 +49,13 @@ const CC_ADDRESS: usize = 1;
 const CC_END: usize = 2;
 /// Capture register of [`Clock::now`] and of the RTC tick before sleeping.
 const CC_NOW: usize = 3;
+/// Mean fraction of a microsecond, in 1/512 us, that the capture of
+/// [`CC_NOW`] cuts: TIMER0 counts whole microseconds since its start on an
+/// RTC tick, and the pause's tick falls anywhere within one of them.
+const CAPTURE_FRACTION: u32 = 256;
+/// Mask of the fractions of a microsecond, in 1/512 us, that the clock
+/// carries.
+const FRACTION_MASK: u32 = 511;
 /// Compare register starting the radio (PPI channels 20 and 21), and once
 /// the radio started the deadline of a wait.
 const CC_START: usize = 0;
@@ -292,6 +299,9 @@ pub struct Clock<'peripherals> {
     _timer: Peri<'peripherals, TIMER0>,
     /// Time at which TIMER0 counted zero.
     base:   At,
+    /// Fractions of a microsecond, in 1/512 us, cut from the time at pauses
+    /// and restarts and not yet carried into it.
+    carry:  u32,
     /// Restarts at which the crystal was not running yet.
     late:   u32,
     /// Current crystal lead time.
@@ -427,6 +437,8 @@ impl Drop for TemperatureMeasurement {
 
 /// Owns an in-progress clock restart until its future commits or cancels.
 struct ResumeGuard<'clock, 'peripherals> {
+    /// Carried fractions restored when the future is cancelled.
+    carry:     u32,
     /// Borrow prevents any other clock operation until this restart finishes.
     clock:     &'clock mut Clock<'peripherals>,
     /// Successful restarts transfer their crystal reference to the clock.
@@ -443,7 +455,7 @@ impl<'clock, 'peripherals> ResumeGuard<'clock, 'peripherals> {
 
     /// Starts a restart transaction without acquiring the crystal early.
     const fn new(clock: &'clock mut Clock<'peripherals>, origin: (u32, At)) -> Self {
-        Self { clock, finished: false, origin, requested: false }
+        Self { carry: clock.carry, clock, finished: false, origin, requested: false }
     }
 
     /// Acquires the crystal only once the scheduled wake time is reached.
@@ -468,6 +480,7 @@ impl Drop for ResumeGuard<'_, '_> {
         REGS.tasks_clear().write_value(1);
         RTC.events_compare(RTC_RESUME).write_value(0);
         self.clock.paused = Some(self.origin);
+        self.clock.carry = self.carry;
         if self.requested {
             CLOCK.intenclr().write(|w| w.set_hfclkstarted(true));
             release_crystal();
@@ -560,6 +573,14 @@ impl<'peripherals> Clock<'peripherals> {
         });
     }
 
+    /// `time` with `fraction` 1/512 us added to the carried fractions, and
+    /// the whole microseconds among them carried into it.
+    const fn carried(&mut self, time: At, fraction: u32) -> At {
+        let (carry, whole) = carry_fraction(self.carry, fraction);
+        self.carry = carry;
+        time.after(whole)
+    }
+
     /// The crystal's late restarts and its current lead time.
     #[inline]
     #[must_use = "the statistics are only read"]
@@ -628,7 +649,12 @@ impl<'peripherals> Clock<'peripherals> {
             warn!("clock restart missed its tick");
         }
         PPI.chenclr().write(|w| w.set_ch(PPI_RESUME, true));
-        self.base = time.after(ticks_to_us(started_at));
+        // `ticks_to_us` floors: its exact remainder is carried, as Zephyr's
+        // ticker keeps the remainder of each expiry (`remainder_current` in
+        // `ticker.c`) and starts the event's timer with it
+        // (`radio_tmr_start` in `radio.c`), so the handover from the RTC to
+        // TIMER0 adds no bias.
+        self.base = self.carried(time.after(ticks_to_us(started_at)), tick_fraction(started_at));
         self.paused = None;
         let (shortest, longest) = CRYSTAL_LEAD_RANGE_US;
         if !crystal_running() {
@@ -715,7 +741,9 @@ impl<'peripherals> Clock<'peripherals> {
             }
         };
         chip::disable_channel(PPI_SYNC);
-        let time = self.base.after(Micros(REGS.cc(CC_NOW).read()));
+        // CC_NOW counts whole microseconds: it cuts half of one on average,
+        // which is carried, as the exact fraction of each capture is unknown.
+        let time = self.carried(self.base.after(Micros(REGS.cc(CC_NOW).read())), CAPTURE_FRACTION);
         REGS.tasks_stop().write_value(1);
         // STOP alone keeps drawing current (anomaly 78 of the nRF52832 and the
         // nRF52833), and on the nRF51 only SHUTDOWN powers the timer down.
@@ -792,6 +820,7 @@ impl<'peripherals> Clock<'peripherals> {
             _rtc:   rtc,
             _timer: timer,
             base:   At::ZERO,
+            carry:  0,
             late:   0,
             lead:   CRYSTAL_LEAD_US,
             paused: Some((rtc_now(), At::ZERO)),
@@ -821,7 +850,17 @@ impl<'peripherals> Clock<'peripherals> {
         }
         self.pause();
         let Some((tick, time)) = self.paused else { return true };
-        let ticks = us_to_ticks(at.before(SETUP).since(time));
+        // `at` is ahead of the paused time, but its setup start may not be:
+        // `idle_until` pauses at the moment it is called, which can be less
+        // than [`SETUP_US`] before `at`. A wrapping span there would arm a
+        // restart some 71 minutes out, so the start is taken as too late,
+        // like the check below, as Zephyr aborts a late prepare
+        // (`lll_preempt_calc` in `lll_peripheral.c`) rather than wait.
+        let Some(span) = at.before(SETUP).ahead_of(time) else {
+            self.resume_now().await;
+            return true;
+        };
+        let ticks = us_to_ticks(span);
         let resume = tick.wrapping_add(ticks) & RTC_MASK;
         let elapsed = rtc_now().wrapping_sub(tick) & RTC_MASK;
         if ticks < elapsed.saturating_add(us_to_ticks(self.lead)).saturating_add(RTC_MIN_TICKS) {
@@ -1214,6 +1253,18 @@ fn passed(tick: u32) -> bool {
 /// The RTC counter.
 fn rtc_now() -> u32 { RTC.counter().read().counter() }
 
+/// `carry` and `fraction`, both in 1/512 us, split into the fraction still
+/// carried and the whole microseconds among them.
+const fn carry_fraction(carry: u32, fraction: u32) -> (u32, Micros) {
+    let sum = carry.wrapping_add(fraction);
+    (sum & FRACTION_MASK, Micros(sum.wrapping_shr(9)))
+}
+
+/// Fraction of a microsecond, in 1/512 us, that [`ticks_to_us`] cuts from
+/// `ticks`. The low 9 bits of the product do not depend on its wrap, as 2^32
+/// is a multiple of 512.
+const fn tick_fraction(ticks: u32) -> u32 { ticks.wrapping_mul(15_625) & FRACTION_MASK }
+
 /// Time of `ticks` RTC ticks, 15625/512 us each.
 const fn ticks_to_us(ticks: u32) -> Micros {
     Micros(u64::from(ticks).saturating_mul(15_625).wrapping_shr(9).saturating_cast())
@@ -1236,6 +1287,68 @@ mod tests {
         // A lead asks for more room.
         assert_eq!(armed_ahead(At(1_005), now, Micros(5)), Some(Micros(5)));
         assert_eq!(armed_ahead(At(1_004), now, Micros(5)), None);
+    }
+
+    #[test]
+    fn a_pause_and_a_restart_carry_the_fractions_they_cut_from_the_time() {
+        /// Error of the time `base` and `carry` from the exact time `exact`,
+        /// all in 1/512 us.
+        fn error(base: At, carry: u32, exact: u64) -> i64 {
+            let whole = base.offset_from(At(exact.wrapping_shr(9).saturating_cast()));
+            i64::from(whole).strict_mul(512).strict_add(i64::from(carry)).strict_sub(i64::from(fraction_of(exact)))
+        }
+        /// The fraction of a microsecond in `exact`, in 1/512 us.
+        fn fraction_of(exact: u64) -> u32 { (exact & u64::from(FRACTION_MASK)).saturating_cast() }
+        // A fixed xorshift sequence of tick counts, for a reproducible run.
+        let mut state = 0x2545_F491_u32;
+        let mut next = |range: u32| {
+            state ^= state.wrapping_shl(13);
+            state ^= state.wrapping_shr(17);
+            state ^= state.wrapping_shl(5);
+            state.strict_rem(range)
+        };
+        // The exact time at which TIMER0 last started, in 1/512 us, and the
+        // clock's time base for it, with and without the carry.
+        let mut exact = 0_u64;
+        let (mut base, mut carry) = (At::ZERO, 0_u32);
+        let mut floored = At::ZERO;
+        let cycles = 1000_u32;
+        for _ in 0..cycles {
+            // TIMER0 runs for `running` ticks and counts the whole
+            // microseconds since its start on a tick: the pause's capture.
+            let running = next(2000).strict_add(20);
+            let capture = ticks_to_us(running);
+            exact = exact.strict_add(u64::from(running).strict_mul(15_625));
+            let (kept, whole) = carry_fraction(carry, CAPTURE_FRACTION);
+            let time = base.after(capture).after(whole);
+            let floored_time = floored.after(capture);
+            // The RTC counts `paused` ticks until the restart.
+            let paused = next(30_000).strict_add(100);
+            exact = exact.strict_add(u64::from(paused).strict_mul(15_625));
+            let (left, more) = carry_fraction(kept, tick_fraction(paused));
+            base = time.after(ticks_to_us(paused)).after(more);
+            carry = left;
+            floored = floored_time.after(ticks_to_us(paused));
+            assert!(carry < 512);
+        }
+        // Without the carry the clock falls about 1 us behind at each cycle.
+        // With it only the unknown fraction of each capture stays, which
+        // averages out: a random walk of about 9 us after 1000 cycles.
+        let behind = error(floored, 0, exact);
+        assert!(behind < -i64::from(cycles).strict_mul(512).strict_div(2), "{behind}");
+        let left = error(base, carry, exact);
+        assert!(left.abs() < 30 * 512, "{left}");
+        // Whole microseconds among the fractions are carried into the time.
+        assert_eq!(carry_fraction(511, 1), (0, Micros(1)));
+        assert_eq!(carry_fraction(300, 300), (88, Micros(1)));
+        assert_eq!(carry_fraction(0, 511), (511, Micros::ZERO));
+        // The fraction `ticks_to_us` cuts, across the wrap of the product.
+        assert_eq!(tick_fraction(1), 15_625_u32.strict_rem(512));
+        assert_eq!(tick_fraction(512), 0);
+        let large = 0x00FF_FFFF_u32;
+        let exact_large = u64::from(large).strict_mul(15_625);
+        assert_eq!(u64::from(tick_fraction(large)), exact_large.strict_rem(512));
+        assert_eq!(u64::from(ticks_to_us(large).0), exact_large.strict_div(512));
     }
 
     #[test]
