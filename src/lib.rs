@@ -111,6 +111,10 @@ mod sleep;
 /// Software AES-128 in place of the ECB, for the tests.
 #[cfg(test)]
 mod test_aes;
+/// The random generator of the tests that feed random input from the air and
+/// the host.
+#[cfg(test)]
+mod test_rng;
 /// The host's clock in place of the RTC, for the tests.
 #[cfg(test)]
 mod test_time;

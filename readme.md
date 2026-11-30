@@ -163,6 +163,14 @@ Behaviour worth knowing:
   Exceeded (0x07). Beside it the legacy advertising commands get Command Disallowed (0x0C), as
   the specification has it for the mix; disabling legacy advertising succeeds. With TrouBLE, enable its feature
   `extended-advertising` and advertise with `advertise_ext`.
+- **Malformed packets.** A command's parameters are the octets its length octet names, as an H4
+  transport frames them (Core, Vol 4, Part E, 5.4.1): octets after them are ignored, and a command whose length octet
+  names more than its packet holds gets Invalid HCI Command Parameters (0x12) under its own opcode, not run, where
+  Zephyr's controller drops it without a response (`hci.c` `hci_cmd_handle`) and leaves the host waiting. A packet
+  longer than the largest the controller takes is cut to it, header first, so such a command is refused the same way
+  and such an ACL packet, whose length field then names more than it holds, is dropped. Every command with its
+  three header octets gets exactly one Command Complete or Command Status, Host Number Of Completed Packets none; a
+  shorter one names no opcode to answer and is dropped, as in Zephyr.
 - **The lock** around the transport's state is Embassy's `PanicRawMutex`, which holds no interrupts off, so the
   transport never delays the link layer. Use the transport from one executor in thread mode.
 
@@ -390,6 +398,15 @@ every lint group (`restriction` included) on the host and on the chip's target, 
 `rustdoc`. The crate's [`.cargo/config.toml`](.cargo/config.toml) makes the host the default target, so `cargo test`
 runs on the PC. The crate needs the nightly toolchain its [`rust-toolchain.toml`](rust-toolchain.toml) names: it uses
 const trait implementations, default field values and a few integer conversion features ([`src/lib.rs`](src/lib.rs)).
+
+Beside the tests of each rule, random and mutated input goes into every parser and state machine that takes it:
+every control opcode with every length in every encryption phase, and whole connection events with random headers,
+lengths, CRC and MIC failures while a host makes random requests through the link API and now and then leaves its
+queues full (`connection/tests/fuzz.rs`); and commands of every opcode with random, cut and mutated parameters and
+wrong length octets, and ACL packets with random handles, flags and length fields, into the HCI transport while the
+link layer's side starts and ends links (`hci/tests/fuzz.rs`). Nothing may panic, overflow or stop making progress,
+every command gets exactly one response that names it, and every event parses in `bt-hci`. The inputs come from a
+fixed xorshift generator (`src/test_rng.rs`) with fixed seeds, so every run is the same and a failure repeats.
 
 The crate follows the main branch of every dependency and commits no `Cargo.lock`.
 

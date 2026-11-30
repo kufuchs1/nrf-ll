@@ -4,6 +4,9 @@
 
 extern crate alloc;
 
+/// Random and mutated packets from the host.
+mod fuzz;
+
 use super::*;
 use crate::{
     advertiser::Kind as AdvType,
@@ -11,7 +14,7 @@ use crate::{
     link::{ACL_IN_BUFFERS, ACL_OUT_BUFFERS, ConnectionParams, LtkAnswer, OnAir, ParamRange},
     pdu::{Llid, Peer},
 };
-use alloc::{sync::Arc, task::Wake};
+use alloc::{sync::Arc, task::Wake, vec, vec::Vec};
 use bt_hci::{
     ControllerToHostPacket,
     cmd::{
@@ -77,6 +80,31 @@ enum Kind {
     Acl(u16, bool),
     /// An event with its code.
     Event(u8),
+}
+
+/// A packet as the host writes it, whatever its octets: what
+/// `ExternalController` never writes. `ACL` makes it an ACL packet, a
+/// command otherwise.
+struct Raw<const ACL: bool>(Vec<u8>);
+
+impl<const ACL: bool> PacketToController for Raw<ACL> {
+    const KIND: PacketKind = if ACL { PacketKind::AclData } else { PacketKind::Cmd };
+
+    fn size(&self) -> usize { self.0.len() }
+
+    fn write_hci<W>(&self, mut writer: W) -> Result<(), W::Error>
+    where
+        W: embedded_io::Write,
+    {
+        writer.write_all(&self.0)
+    }
+
+    async fn write_hci_async<W>(&self, mut writer: W) -> Result<(), W::Error>
+    where
+        W: embedded_io_async::Write,
+    {
+        writer.write_all(&self.0).await
+    }
 }
 
 /// A packet as the host reads it: what it is, and its event parameters or
@@ -182,7 +210,7 @@ fn read(hci: &Hci<'_>) -> Option<Read> {
 /// The status of the Command Complete event that answers the command of
 /// `opcode` with the raw `params`, `None` without one.
 fn raw_status(hci: &Hci<'_>, opcode: u16, params: &[u8]) -> Option<u8> {
-    let response = poll_once(hci.command(opcode, params))??;
+    let response = poll_once(hci.command(opcode, Some(params)))??;
     match *response.bytes() {
         [0x0E, _, 1, low, high, status, ..] if u16::from_le_bytes([low, high]) == opcode => Some(status),
         _ => None,
@@ -759,4 +787,57 @@ fn enabling_again_or_new_data_leaves_high_duty_directed_advertising_as_it_starte
     assert_eq!(status_of(&hci, &LeSetAdvEnable::new(false)), Some(SUCCESS));
     assert_eq!(status_of(&hci, &LeSetAdvEnable::new(true)), Some(SUCCESS));
     assert_eq!(poll_once(shared.changed()), Some(()));
+}
+
+#[test]
+fn a_command_longer_than_any_the_controller_takes_is_refused_under_its_opcode() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    // Set Event Mask with 255 parameter octets and one more: the packet is
+    // cut to the largest the controller takes. Without extended advertising
+    // its length octet then names more than it holds; with it, the 255
+    // octets it names are all there, and the command takes its eight.
+    let mut packet = vec![0x01, 0x0C, 0xFF];
+    packet.resize(WRITE_MAX.strict_add(1), 0xFF);
+    assert!(write(&hci, &Raw::<false>(packet)));
+    let status = if cfg!(feature = "extended-advertising") { SUCCESS } else { INVALID_PARAMETERS };
+    assert_eq!(event_head(&hci), Some((0x0E, [1, 0x01, 0x0C, status])));
+    assert_eq!(read(&hci), None);
+}
+
+#[test]
+fn a_command_has_the_parameters_its_length_octet_names() {
+    let shared = Shared::new();
+    let hci = Hci::new(&shared);
+    let status = |packet: &[u8]| {
+        assert!(write(&hci, &Raw::<false>(packet.to_vec())));
+        let (code, [_, _, _, status]) = event_head(&hci)?;
+        (code == 0x0E).then_some(status)
+    };
+    // Read BD_ADDR takes none: one named but missing is refused.
+    assert_eq!(status(&[0x09, 0x10, 0]), Some(SUCCESS));
+    assert_eq!(status(&[0x09, 0x10, 1]), Some(INVALID_PARAMETERS));
+    // Set Event Mask takes eight: octets after the two named are no
+    // parameters.
+    assert_eq!(status(&[0x01, 0x0C, 8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), Some(SUCCESS));
+    assert_eq!(status(&[0x01, 0x0C, 2, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), Some(INVALID_PARAMETERS));
+    // Host Number Of Completed Packets has no response, whatever its length.
+    assert_eq!(status(&[0x35, 0x0C, 5]), None);
+}
+
+#[test]
+fn an_acl_packet_longer_than_any_the_controller_takes_is_dropped() {
+    let shared = Shared::new();
+    let hci = initialised(&shared);
+    connect(&shared);
+    assert_eq!(event_head(&hci).map(|(code, _)| code), Some(0x3E));
+    // Handle 0, a first fragment, as one write: none of it may reach the
+    // link, not even as an empty fragment.
+    let mut packet = vec![0x00, 0x20];
+    let len = WRITE_MAX.strict_sub(ACL_HEADER_LEN).strict_add(1);
+    packet.extend(len.saturating_cast::<u16>().to_le_bytes());
+    packet.resize(len.strict_add(ACL_HEADER_LEN), 1);
+    assert!(write(&hci, &Raw::<true>(packet)));
+    assert!(!shared.has_acl_out());
+    assert_eq!(read(&hci), None);
 }

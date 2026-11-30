@@ -105,7 +105,7 @@ use bt_hci::{
 use core::{
     convert::Infallible,
     error::Error as CoreError,
-    fmt::{self, Display, Formatter},
+    fmt::{self, Display, Formatter, Write as FmtWrite},
     mem,
 };
 use embassy_futures::select::select;
@@ -114,7 +114,7 @@ use embassy_sync::{
     channel::Channel,
     signal::Signal,
 };
-use embedded_io::{Error as IoError, ErrorKind, ErrorType};
+use embedded_io::{Error as IoError, ErrorKind, ErrorType, Write, WriteFmtError};
 use event::{EVENT_MAX, Packet};
 
 /// The ACL data header: handle with flags, and length.
@@ -282,6 +282,58 @@ struct Current {
     /// complete event the host masked is never reported, nor its data and
     /// its end.
     reported: bool,
+}
+
+/// A writer that keeps the octets that fit its buffer and drops the rest:
+/// a packet longer than any the controller takes keeps its header, and the
+/// transport sees that its length field names more than it holds. A plain
+/// slice would drop a whole write that does not fit (`embedded-io`'s
+/// `write_all`), so a packet written in one go would arrive as zeros: a
+/// command of opcode 0, an empty fragment for the handle 0.
+struct Cut<'buffer>(&'buffer mut [u8]);
+
+impl ErrorType for Cut<'_> {
+    type Error = Infallible;
+}
+
+impl FmtWrite for Cut<'_> {
+    #[inline]
+    fn write_char(&mut self, c: char) -> fmt::Result { self.write_str(c.encode_utf8(&mut [0; 4])) }
+
+    #[inline]
+    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result { fmt::write(self, args) }
+
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let Ok(()) = Write::write_all(self, s.as_bytes());
+        Ok(())
+    }
+}
+
+impl Write for Cut<'_> {
+    #[inline]
+    fn flush(&mut self) -> Result<(), Self::Error> { Ok(()) }
+
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        let fit = buf.len().min(self.0.len());
+        if let (Some((head, tail)), Some(source)) = (mem::take(&mut self.0).split_at_mut_checked(fit), buf.get(..fit)) {
+            head.copy_from_slice(source);
+            self.0 = tail;
+        }
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
+        let Ok(_) = self.write(buf);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_fmt(&mut self, fmt: fmt::Arguments<'_>) -> Result<(), WriteFmtError<Self::Error>> {
+        fmt::write(self, fmt).map_err(|_error| WriteFmtError::FmtError)
+    }
 }
 
 /// The three event masks.
@@ -777,22 +829,26 @@ impl Transport for Hci<'_> {
         P: PacketToController,
     {
         // The packet is copied before the future starts, so the future does
-        // not hold the host's packet.
+        // not hold the host's packet. A packet longer than any the
+        // controller takes is cut: its length field then names more than it
+        // holds, and it is refused or dropped.
         let mut bytes = [0_u8; WRITE_MAX];
         let size = tx.size().min(WRITE_MAX);
-        if let Some(mut writer) = bytes.get_mut(..size) {
-            // A packet longer than any the controller takes is cut: its
-            // length field then names more than it holds, and it is dropped.
-            _ = tx.write_hci(&mut writer);
+        if let Some(buffer) = bytes.get_mut(..size) {
+            _ = tx.write_hci(Cut(buffer));
         }
         let kind = P::KIND;
         async move {
             let packet = bytes.get(..size).unwrap_or_default();
             match kind {
                 PacketKind::Cmd => {
-                    let Some((&[low, high, _], params)) = packet.split_first_chunk::<3>() else { return Ok(()) };
+                    let Some((&[low, high, len], rest)) = packet.split_first_chunk::<3>() else { return Ok(()) };
                     let opcode = u16::from_le_bytes([low, high]);
-                    if let Some(response) = self.command(opcode, params).await {
+                    // The parameters are as many octets as the length octet
+                    // names (Core, Vol 4, Part E, 5.4.1). A packet without
+                    // its header names no opcode to answer, and is dropped as
+                    // Zephyr's controller drops it (`hci.c` `hci_cmd_handle`).
+                    if let Some(response) = self.command(opcode, rest.get(..usize::from(len))).await {
                         self.responses.send(response).await;
                         self.written.signal(());
                     }

@@ -483,18 +483,20 @@ impl Hci<'_> {
 
     /// Runs the command `opcode` with `params` and returns its Command
     /// Complete or Command Status event; Host Number Of Completed Packets
-    /// has none.
-    pub(super) async fn command(&self, opcode: u16, params: &[u8]) -> Option<Packet> {
-        let mut reader = Params(params);
+    /// has none. A command whose length octet named more parameters than
+    /// its packet holds, `None` for `params`, is refused with Invalid HCI
+    /// Command Parameters and not run: the host still gets its response.
+    pub(super) async fn command(&self, opcode: u16, params: Option<&[u8]>) -> Option<Packet> {
+        if opcode == HOST_COMPLETED_PACKETS {
+            return None;
+        }
+        let Some(octets) = params else { return Some(failed(opcode, INVALID_PARAMETERS)) };
         if opcode == RESET {
             self.link.reset().await;
             self.reset_state();
             return Some(done(opcode, SUCCESS));
         }
-        if opcode == HOST_COMPLETED_PACKETS {
-            return None;
-        }
-        Some(self.run(opcode, &mut reader).unwrap_or_else(|failure| failed(opcode, failure)))
+        Some(self.run(opcode, &mut Params(octets)).unwrap_or_else(|failure| failed(opcode, failure)))
     }
 
     /// Refuses a handle other than the advertising set's.

@@ -4,6 +4,8 @@ extern crate alloc;
 
 /// The answer path against a central that follows the specification.
 mod central;
+/// Random and mutated PDUs from the central.
+mod fuzz;
 /// The central's unknown responses to procedures of ours.
 mod unknown;
 
