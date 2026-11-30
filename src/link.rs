@@ -1232,7 +1232,7 @@ impl Shared {
     /// The advertising to run, if the host enabled it and no connection
     /// exists. With extended advertising the link layer task takes it
     /// through [`Self::renewed_advertising`] instead.
-    #[cfg(any(test, not(feature = "extended-advertising")))]
+    #[cfg(any(test, feature = "testing", not(feature = "extended-advertising")))]
     pub(crate) fn advertising(&self) -> Option<AdvSettings> {
         self.state.lock(|state| (!state.connected && state.adv_enabled).then_some(state.adv))
     }
@@ -2055,6 +2055,38 @@ impl<'shared> Link<'shared> {
             own: self.shared.own_address(key),
             #[cfg(feature = "directed-advertising")]
             target: self.shared.directed_target((params.private, params.kind, params.peer)),
+        })
+    }
+
+    /// [`Self::advertise`] with `fill` and `encrypt` in place of the RNG
+    /// and the ECB, for the tests of this crate and, with the feature
+    /// `testing`, of a host's, which have neither: our private address is a
+    /// new one each call, not kept for its lifetime, which needs the clock,
+    /// and is drawn before the target of directed advertising.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::advertise`].
+    #[cfg(all(any(test, feature = "testing"), feature = "directed-advertising"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn advertise_drawn<Fill, Encrypt>(
+        self,
+        params: &AdvParams,
+        (adv, scan): (&[u8], &[u8]),
+        mut fill: Fill,
+        encrypt: Encrypt,
+    ) -> Result<(), Error>
+    where
+        Fill: FnMut(&mut [u8]),
+        Encrypt: Fn([u8; 16], [u8; 16]) -> [u8; 16] + Copy,
+    {
+        let identity = self.shared.state.lock(|state| state.adv.address);
+        self.advertise_with(params, adv, scan, |key| OnAir {
+            #[cfg(feature = "extended-advertising")]
+            limits: None,
+            own: key.map_or(identity, |private_key| new_private_address(private_key, &mut fill, encrypt)),
+            target: self.shared.directed_target_with((params.private, params.kind, params.peer), &mut fill, encrypt),
         })
     }
 

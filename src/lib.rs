@@ -119,6 +119,10 @@ mod test_rng;
 /// The host's clock in place of the RTC, for the tests.
 #[cfg(test)]
 mod test_time;
+/// Seams of the link layer for a host's tests, with the feature `testing`.
+#[cfg(feature = "testing")]
+#[doc(hidden)]
+pub mod testing;
 
 /// The PPI channels of the link layer on the nRF52 chips: those of the clock,
 /// the turnaround and the CCM.

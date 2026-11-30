@@ -54,8 +54,13 @@ for set in $SETS52; do
         run cargo clippy --workspace --lib --target thumbv7em-none-eabihf --no-default-features --features "nrf52832$hci,$set,defmt"
     done
 done
-# The constructors for a host's tests.
-run cargo clippy --workspace --all-targets --no-default-features --features nrf52832,testing
+# The constructors and seams for a host's tests, with legacy and extended
+# advertising.
+for set in nrf52832,testing nrf52832,testing,directed-advertising nrf52833,testing,directed-advertising,extended-advertising; do
+    run cargo test --no-default-features --features "$set"
+    run cargo clippy --workspace --all-targets --no-default-features --features "$set"
+    run cargo clippy --workspace --lib --target thumbv7em-none-eabihf --no-default-features --features "$set"
+done
 run cargo clippy --workspace --lib --target thumbv7em-none-eabihf --no-default-features --features nrf52833,coded-phy,testing
 run cargo clippy --workspace --lib --target thumbv6m-none-eabi --no-default-features --features nrf51,testing
 if cargo check --features coded-phy >/dev/null 2>&1; then
