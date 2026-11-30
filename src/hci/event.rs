@@ -165,10 +165,11 @@ pub const fn connection_failed(status: u8, enhanced: bool) -> Packet {
 }
 
 /// LE Advertising Set Terminated of the set `set`: with status 0 for a
-/// connection under `handle`, or with the error that ended the set.
+/// connection under `handle`, or with the error that ended the set, and
+/// the completed extended advertising events `events`.
 #[cfg(feature = "extended-advertising")]
-pub const fn set_terminated(status: u8, set: u8, handle: u16) -> Packet {
-    Packet::le(LE_ADVERTISING_SET_TERMINATED).u8(status).u8(set).u16(handle).u8(0)
+pub const fn set_terminated(status: u8, set: u8, handle: u16, events: u8) -> Packet {
+    Packet::le(LE_ADVERTISING_SET_TERMINATED).u8(status).u8(set).u16(handle).u8(events)
 }
 
 /// LE Connection Update Complete.

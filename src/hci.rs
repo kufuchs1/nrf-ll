@@ -127,6 +127,8 @@ mod reassembly;
 #[cfg(test)]
 mod trouble_tests;
 
+#[cfg(feature = "extended-advertising")]
+use crate::link::AdvLimit;
 use crate::{
     advertiser::DATA_MAX,
     crypto,
@@ -218,6 +220,9 @@ const UNSUPPORTED_REMOTE: u8 = 0x1A;
 const UNSPECIFIED: u8 = 0x1F;
 /// Status: Advertising Timeout.
 const ADVERTISING_TIMEOUT: u8 = 0x3C;
+/// Status: Limit Reached.
+#[cfg(feature = "extended-advertising")]
+const LIMIT_REACHED: u8 = 0x43;
 
 /// Event mask: Disconnection Complete.
 const MASK_DISCONNECTION: u64 = 1 << 4;
@@ -529,6 +534,17 @@ impl<'shared> Hci<'shared> {
 }
 
 impl<'shared, const PDU: usize> Hci<'shared, PDU> {
+    /// Advertising ended without a connection, with `status`: the set's
+    /// end with the completed events `events`.
+    #[cfg(feature = "extended-advertising")]
+    fn advertising_ended(&self, masks: Masks, status: u8, events: u8) -> Option<Packet> {
+        let set = self.state.lock(|state| {
+            state.adv_enabled = false;
+            state.set
+        });
+        set.filter(|_| masks.le(LE_MASK_SET_TERMINATED)).map(|handle| event::set_terminated(status, handle, 0, events))
+    }
+
     /// High duty cycle directed advertising ended without a connection: the
     /// connection complete event with Advertising Timeout, or with extended
     /// advertising the set's end.
@@ -539,14 +555,7 @@ impl<'shared, const PDU: usize> Hci<'shared, PDU> {
             masks.connection().map(|enhanced| event::connection_failed(ADVERTISING_TIMEOUT, enhanced))
         }
         #[cfg(feature = "extended-advertising")]
-        {
-            let set = self.state.lock(|state| {
-                state.adv_enabled = false;
-                state.set
-            });
-            set.filter(|_| masks.le(LE_MASK_SET_TERMINATED))
-                .map(|handle| event::set_terminated(ADVERTISING_TIMEOUT, handle, 0))
-        }
+        self.advertising_ended(masks, ADVERTISING_TIMEOUT, 0)
     }
 
     /// Number Of Completed Packets for the fragments the central
@@ -596,7 +605,7 @@ impl<'shared, const PDU: usize> Hci<'shared, PDU> {
             state.extra = state
                 .set
                 .filter(|_| masks.le(LE_MASK_SET_TERMINATED))
-                .map(|set| event::set_terminated(SUCCESS, set, handle));
+                .map(|set| event::set_terminated(SUCCESS, set, handle, 0));
         });
         let enhanced = masks.connection()?;
         Some(event::connection_complete(handle, &info, enhanced))
@@ -640,12 +649,22 @@ impl<'shared, const PDU: usize> Hci<'shared, PDU> {
         if received == Event::AdvertisingTimeout {
             return self.advertising_timeout(masks);
         }
+        #[cfg(feature = "extended-advertising")]
+        if let Event::AdvertisingLimit { events, limit } = received {
+            let status = match limit {
+                AdvLimit::Duration => ADVERTISING_TIMEOUT,
+                AdvLimit::Events => LIMIT_REACHED,
+            };
+            return self.advertising_ended(masks, status, events);
+        }
         let Some(current) = link.filter(|known| known.reported) else {
             // A request of a link the host does not know of is refused at
             // once rather than left to the link layer's timeouts.
             if let Some(unknown) = link {
                 match received {
                     Event::LtkRequest { ediv: _, rand: _ } => _ = self.link.ltk_reply(unknown.epoch, None),
+                    #[cfg(feature = "extended-advertising")]
+                    Event::AdvertisingLimit { events: _, limit: _ } => {},
                     Event::ParamsRequested(_) => {
                         _ = self.link.reply_params(unknown.epoch, Err(UNSUPPORTED_REMOTE));
                     },
@@ -669,6 +688,8 @@ impl<'shared, const PDU: usize> Hci<'shared, PDU> {
         let handle = current.handle;
         match received {
             Event::AdvertisingTimeout | Event::Connected(_) => None,
+            #[cfg(feature = "extended-advertising")]
+            Event::AdvertisingLimit { events: _, limit: _ } => None,
             Event::DataLength(lengths) => masks.le(LE_MASK_DATA_LENGTH).then(|| event::data_length(handle, lengths)),
             Event::Disconnected(reason) => {
                 self.state.lock(|state| state.link = None);

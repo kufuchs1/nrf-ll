@@ -2,7 +2,7 @@
 //! resulting connection.
 
 #[cfg(feature = "extended-advertising")]
-use crate::advertiser::Setup;
+use crate::{advertiser::Setup, advertiser::extended::settings_event_us, link::Run};
 use crate::{
     advertiser::{self, Accepted, Counters, Settings},
     clock::{At, Clock, Micros, SETUP},
@@ -39,6 +39,16 @@ impl Deref for Taken<'_> {
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) { self.0.resolving.clear(); }
+}
+
+/// An advertising event that ended without a connection.
+#[derive(Clone, Copy)]
+struct Pass {
+    /// The enable of the advertising it counts towards.
+    #[cfg(feature = "extended-advertising")]
+    run:     Run,
+    /// When it started.
+    started: At,
 }
 
 /// What ended a sleep between two advertising events.
@@ -94,6 +104,57 @@ impl Pause for Between<'_, '_, '_> {
     }
 }
 
+/// Sleeps to the next advertising event after `pass`, or reports the end
+/// of the advertising if the event was the last of its limits. Returns
+/// false if the advertising changed meanwhile.
+async fn after_event(settings: Taken<'_>, pass: Pass, between: &mut Between<'_, '_, '_>) -> bool {
+    let next = pass.started.after(interval(&settings).await);
+    let high_duty = settings.kind.is_high_duty();
+    #[cfg(feature = "extended-advertising")]
+    let length = Micros(settings_event_us(&settings));
+    // The sleep, up to an advertising interval, needs no key of the
+    // resolving list; the next pass takes the host's again.
+    drop(settings);
+    // The sleep returns `SETUP_US` early, for a radio start the timer
+    // triggers; advertising starts when it returns, so it sleeps that much
+    // longer to keep the advertising interval. High duty cycle directed
+    // advertising keeps the early start instead: its events must be at most
+    // 3.75 ms apart, which the loop's own time would otherwise exceed.
+    #[cfg(not(feature = "extended-advertising"))]
+    let wake = if high_duty { next } else { next.after(SETUP) };
+    #[cfg(feature = "extended-advertising")]
+    let wake = match between.shared.advertising_event_sent(pass.run) {
+        Err(end) => {
+            report_end(end, between.shared).await;
+            return true;
+        },
+        Ok(_) if high_duty => next,
+        Ok(deadline) => {
+            let now = between.clock.now();
+            let left = deadline.map(|at| at.saturating_duration_since(Instant::now()).as_micros().saturating_cast());
+            wake_within(next, left.map(|micros| now.after(Micros(micros))), length)
+        },
+    };
+    between.wake = wake;
+    sleep_between_events(between).await
+}
+
+/// Starts an advertising event of `settings` within the advertising's
+/// limits: returns the enable it counts towards, or reports the end of the
+/// advertising and returns `None` if the event would not end within its
+/// duration.
+#[cfg(feature = "extended-advertising")]
+async fn begin_event(settings: &Settings, shared: &Shared) -> Option<Run> {
+    let length = Duration::from_micros(u64::from(settings_event_us(settings)));
+    match shared.begin_advertising_event(Instant::now(), length) {
+        Ok(run) => Some(run),
+        Err(end) => {
+            report_end(end, shared).await;
+            None
+        },
+    }
+}
+
 /// Ends high duty cycle directed advertising after its time. `since` is
 /// when the advertising was enabled. Returns true if it ended.
 async fn check_limits(settings: &Settings, since: &mut Option<Instant>, shared: &Shared) -> bool {
@@ -103,13 +164,23 @@ async fn check_limits(settings: &Settings, since: &mut Option<Instant>, shared: 
     }
     *since = None;
     shared.stop_advertising();
-    if matches!(
-        select(shared.push_event(Event::AdvertisingTimeout), shared.reset_requested()).await,
-        Either::Second(())
-    ) {
+    report_end(Event::AdvertisingTimeout, shared).await;
+    true
+}
+
+/// Completes a reset of the host: stops the radio and the clock first.
+fn finish_reset(radio: &mut Radio<'_>, clock: &mut Clock<'_>, shared: &Shared) {
+    radio.disable();
+    clock.pause();
+    shared.complete_reset();
+}
+
+/// Reports `end`, the end of advertising without a connection, to the host,
+/// unless a reset comes first, which it then passes on.
+async fn report_end(end: Event, shared: &Shared) {
+    if matches!(select(shared.push_event(end), shared.reset_requested()).await, Either::Second(())) {
         shared.signal_reset();
     }
-    true
 }
 
 /// Sleeps to the next advertising event, serving flash maintenance on the
@@ -161,6 +232,22 @@ fn start_after_aux(setup: Setup, shared: &Shared) {
     );
 }
 
+/// When the sleep after an advertising event ends: [`SETUP`] after `next`,
+/// the next event's start, as the sleep returns that much early. An event
+/// `length` long that would not end by `end`, the end of the advertising's
+/// duration, does not start: the sleep then lasts until `end`, after which
+/// the next pass ends the advertising (Core, Vol 4, Part E, 7.8.56). Zephyr's
+/// `ull_adv_done` (`ull_adv.c`) ends the set at once after the last event
+/// that starts within the duration; here it stays enabled for the whole
+/// duration the host set.
+#[cfg(feature = "extended-advertising")]
+const fn wake_within(next: At, end: Option<At>, length: Micros) -> At {
+    match end {
+        Some(at) if !next.after(length).reached_by(at) => at.after(SETUP),
+        _ => next.after(SETUP),
+    }
+}
+
 /// Runs the link layer forever.
 ///
 /// With `SLOT_GUARD` it checks after each connection event whether the radio
@@ -178,9 +265,7 @@ pub async fn run<const SLOT_GUARD: bool>(radio: &mut Radio<'_>, clock: &mut Cloc
         maintenance::service(clock, radio).await;
         health::checkpoint(15);
         if shared.take_reset() {
-            radio.disable();
-            clock.pause();
-            shared.complete_reset();
+            finish_reset(radio, clock, shared);
         }
         shared.refresh_private_address();
         #[cfg(not(feature = "extended-advertising"))]
@@ -198,23 +283,19 @@ pub async fn run<const SLOT_GUARD: bool>(radio: &mut Radio<'_>, clock: &mut Cloc
         if check_limits(&settings, &mut since, shared).await {
             continue;
         }
+        #[cfg(feature = "extended-advertising")]
+        let Some(run) = begin_event(&settings, shared).await else { continue };
         clock.resume_now().await;
         let (started, event) = advertiser::event(radio, clock, &settings, &mut counters, &mut rx);
         counters.log();
         let Some(Accepted { end, request, setup }) = event else {
-            let next = started.after(interval(&settings).await);
-            let high_duty = settings.kind.is_high_duty();
-            // The sleep, up to an advertising interval, needs no key of the
-            // resolving list; the next pass takes the host's again.
-            drop(settings);
-            // The sleep returns `SETUP_US` early, for a radio start the timer
-            // triggers; advertising starts when it returns, so it sleeps that
-            // much longer to keep the advertising interval. High duty cycle
-            // directed advertising keeps the early start instead: its events
-            // must be at most 3.75 ms apart, which the loop's own time would
-            // otherwise exceed.
-            let wake = if high_duty { next } else { next.after(SETUP) };
-            if !sleep_between_events(&mut Between { clock: &mut *clock, radio: &mut *radio, shared, wake }).await {
+            let pass = Pass {
+                #[cfg(feature = "extended-advertising")]
+                run,
+                started,
+            };
+            let mut between = Between { clock: &mut *clock, radio: &mut *radio, shared, wake: started };
+            if !after_event(settings, pass, &mut between).await {
                 since = None;
             }
             continue;
@@ -253,9 +334,7 @@ pub async fn run<const SLOT_GUARD: bool>(radio: &mut Radio<'_>, clock: &mut Cloc
         #[cfg(feature = "defmt")]
         stats.log_answers(defmt::intern!("connection ended"));
         if matches!(ended, Ended::Reset) {
-            radio.disable();
-            clock.pause();
-            shared.complete_reset();
+            finish_reset(radio, clock, shared);
             continue;
         }
         // The host gets the retained events and every packet the link
@@ -263,9 +342,7 @@ pub async fn run<const SLOT_GUARD: bool>(radio: &mut Radio<'_>, clock: &mut Cloc
         if !connection.flush_after_disconnect(shared).await
             || matches!(select(shared.acl_in_drained(), shared.reset_requested()).await, Either::Second(()))
         {
-            radio.disable();
-            clock.pause();
-            shared.complete_reset();
+            finish_reset(radio, clock, shared);
             continue;
         }
         let Some(how) = ended.link_end() else { continue };
@@ -275,9 +352,7 @@ pub async fn run<const SLOT_GUARD: bool>(radio: &mut Radio<'_>, clock: &mut Cloc
             select(shared.push_event(Event::Disconnected(reason)), shared.reset_requested()).await,
             Either::Second(())
         ) {
-            radio.disable();
-            clock.pause();
-            shared.complete_reset();
+            finish_reset(radio, clock, shared);
         }
     }
 }

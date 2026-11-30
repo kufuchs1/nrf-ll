@@ -1229,9 +1229,7 @@ pub const fn aux_gap_us(primary: Phy) -> u32 {
 #[cfg(feature = "coded-phy")]
 #[inline]
 pub fn fit_interval(settings: &mut Settings) {
-    let (_, channels) = primary_channels(settings.channel_map);
-    let aux_len = auxiliary(settings).as_bytes().len().saturating_sub(HEADER_LEN);
-    let event = event_us_on(channels.max(1), primary_phy(settings), secondary_phy(settings), aux_len);
+    let event = settings_event_us(settings);
     settings.interval = settings.interval.max(event.div_ceil(INTERVAL_UNIT_US).strict_mul(INTERVAL_UNIT_US));
 }
 
@@ -1239,6 +1237,16 @@ pub fn fit_interval(settings: &mut Settings) {
 #[inline]
 #[must_use = "the PDU is only built"]
 pub fn primary(settings: &Settings, aux: AuxPtr) -> ExtPrimary { ext_primary(settings.adi, aux) }
+
+/// The longest an event of `settings` takes, from its start until the end
+/// of an `AUX_CONNECT_RSP` ([`event_us_on`]).
+#[inline]
+#[must_use = "the time is only computed"]
+pub fn settings_event_us(settings: &Settings) -> u32 {
+    let (_, channels) = primary_channels(settings.channel_map);
+    let aux_len = auxiliary(settings).as_bytes().len().saturating_sub(HEADER_LEN);
+    event_us_on(channels.max(1), primary_phy(settings), secondary_phy(settings), aux_len)
+}
 
 /// The TXEN of primary `index` on `primary` in an event whose first
 /// primary starts on air at `first`: `index` spacings later, less the

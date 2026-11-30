@@ -8,6 +8,8 @@ extern crate alloc;
 mod fuzz;
 
 use super::*;
+#[cfg(feature = "extended-advertising")]
+use crate::link::Run;
 use crate::{
     advertiser::Kind as AdvType,
     connection::FEATURES,
@@ -49,15 +51,15 @@ use bt_hci::{
         Status,
     },
 };
-#[cfg(feature = "extended-advertising")]
-use bt_hci::{
-    cmd::le::LeSetExtAdvData,
-    param::{AdvHandle, Operation},
-};
 #[cfg(not(feature = "extended-advertising"))]
 use bt_hci::{
     cmd::le::{LeSetAdvData, LeSetAdvParams, LeSetRandomAddr},
     param::{AdvChannelMap, AdvFilterPolicy, AdvKind},
+};
+#[cfg(feature = "extended-advertising")]
+use bt_hci::{
+    cmd::le::{LeSetAdvSetRandomAddr, LeSetExtAdvData, LeSetExtAdvEnable},
+    param::{AdvHandle, AdvSet, Operation},
 };
 use core::{
     cell::Cell,
@@ -66,6 +68,8 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
+#[cfg(feature = "extended-advertising")]
+use embassy_time::{Duration as Time, Instant};
 
 /// The central's address on the air: a resolvable private address.
 const CENTRAL_RPA: [u8; 6] = [1, 2, 3, 4, 5, 0x40];
@@ -627,6 +631,8 @@ fn the_zero_identity_with_only_a_local_key_gives_advertising_a_private_address()
     let on_air = |key: Option<[u8; 16]>| {
         used.set(key);
         OnAir {
+            #[cfg(feature = "extended-advertising")]
+            limits: None,
             own: Peer::new(LOCAL_RPA, true),
             #[cfg(feature = "directed-advertising")]
             target: Peer::new([0; 6], false),
@@ -1133,4 +1139,127 @@ fn whole_pdus_keep_the_encryption_event_between_the_data_before_and_after_it() {
     assert_eq!(event_head(&hci), Some((0x08, [0, 0, 0, 1])));
     assert_eq!(read(&hci), Some(whole(&after)));
     assert_eq!(read(&hci), None);
+}
+
+/// The transport with the extended advertising set 0 of connectable
+/// undirected advertising from our identity, and LE Advertising Set
+/// Terminated unmasked.
+#[cfg(feature = "extended-advertising")]
+fn with_set(shared: &Shared) -> Hci<'_> {
+    let hci = initialised(shared);
+    let le = LeEventMask::new().enable_le_enhanced_conn_complete_v1(true).enable_le_adv_set_terminated(true);
+    assert_eq!(status_of(&hci, &LeSetEventMask::new(le)), Some(SUCCESS));
+    let params = [0, 1, 0, 0x30, 0, 0, 0x40, 0, 0, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0];
+    assert_eq!(raw_status(&hci, 0x2036, &params), Some(SUCCESS));
+    let address = LeSetAdvSetRandomAddr::new(AdvHandle::new(0), BdAddr::new([1, 2, 3, 4, 5, 0xC6]));
+    assert_eq!(status_of(&hci, &address), Some(SUCCESS));
+    hci
+}
+
+/// LE Set Extended Advertising Enable of the set 0 with a duration in units
+/// of 10 ms and a number of events.
+#[cfg(feature = "extended-advertising")]
+fn enable_set(hci: &Hci<'_>, duration: u16, events: u8) -> Option<u8> {
+    let set = AdvSet {
+        adv_handle:         AdvHandle::new(0),
+        duration:           Duration::from_u16(duration),
+        max_ext_adv_events: events,
+    };
+    status_of(hci, &LeSetExtAdvEnable::new(true, &[set]))
+}
+
+/// Runs `count` advertising events on the link layer's side from `now` on,
+/// 100 ms apart, each ended without a connection, and passes on an end of
+/// the advertising they reach. Returns the enable they ran under.
+#[cfg(feature = "extended-advertising")]
+fn advertise_events(shared: &Shared, now: Instant, count: u64) -> Option<Run> {
+    let mut run = None;
+    for index in 0..count {
+        let at = now.saturating_add(Time::from_millis(index.saturating_mul(100)));
+        let counted = shared.begin_advertising_event(at, Time::from_millis(3)).and_then(|begun| {
+            run = Some(begun);
+            shared.advertising_event_sent(begun)
+        });
+        if let Err(end) = counted {
+            assert!(shared.try_push_event(end));
+            break;
+        }
+    }
+    run
+}
+
+/// The LE Advertising Set Terminated event the host reads next: status,
+/// set, connection handle and completed events.
+#[cfg(feature = "extended-advertising")]
+fn set_terminated(hci: &Hci<'_>) -> Option<[u8; 5]> {
+    let packet = read(hci)?;
+    match *packet.octets() {
+        [0x12, status, set, low, high, events] if packet.code() == Some(0x3E) => Some([status, set, low, high, events]),
+        _ => None,
+    }
+}
+
+/// A duration or a number of events of the extended advertising set ends it
+/// with Advertising Timeout or Limit Reached, as LE Set Extended Advertising
+/// Enable has them, with the events sent where the host limited their
+/// number (Core, Vol 4, Part E, 7.8.56 and 7.7.65.18).
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn the_advertising_set_ends_after_its_duration_or_its_events() {
+    let shared = Shared::new();
+    let hci = with_set(&shared);
+    let now = Instant::from_secs(10);
+    // Three events within 5 s: the third ends the set.
+    assert_eq!(enable_set(&hci, 500, 3), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 3).is_some());
+    assert_eq!(set_terminated(&hci), Some([LIMIT_REACHED, 0, 0, 0, 3]));
+    assert!(shared.advertising().is_none() && !hci.state.lock(|state| state.adv_enabled));
+    // 250 ms and no number of events: the fourth event, 300 ms after the
+    // first, does not start, and no events are named.
+    assert_eq!(enable_set(&hci, 25, 0), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 4).is_some());
+    assert_eq!(set_terminated(&hci), Some([ADVERTISING_TIMEOUT, 0, 0, 0, 0]));
+    // The duration ends first: the events sent are named.
+    assert_eq!(enable_set(&hci, 25, 10), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 4).is_some());
+    assert_eq!(set_terminated(&hci), Some([ADVERTISING_TIMEOUT, 0, 0, 0, 3]));
+    assert_eq!(read(&hci).map(|packet| packet.kind), None);
+    // Without limits the set runs on.
+    assert_eq!(enable_set(&hci, 0, 0), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 300).is_some());
+    assert!(shared.advertising().is_some() && read(&hci).is_none());
+}
+
+/// Enabling the set again while it advertises starts its duration and its
+/// events again with the new values (Core, Vol 4, Part E, 7.8.56); new
+/// advertising data keeps them; disabling it ends it without Advertising
+/// Set Terminated.
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn enabling_the_advertising_set_again_starts_its_limits_again() {
+    let shared = Shared::new();
+    let hci = with_set(&shared);
+    let now = Instant::from_secs(10);
+    assert_eq!(enable_set(&hci, 0, 2), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 1).is_some());
+    assert_eq!(enable_set(&hci, 0, 3), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 2).is_some());
+    assert!(read(&hci).is_none(), "the events before the enable counted");
+    // New data while it runs: the count goes on.
+    let data = LeSetExtAdvData::new(AdvHandle::new(0), Operation::Complete, false, &[2, 1, 6]);
+    assert_eq!(status_of(&hci, &data), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 1).is_some());
+    assert_eq!(set_terminated(&hci), Some([LIMIT_REACHED, 0, 0, 0, 3]));
+    // A duration from a new first event, not from the enable before.
+    assert_eq!(enable_set(&hci, 25, 0), Some(SUCCESS));
+    assert!(advertise_events(&shared, now, 2).is_some());
+    assert_eq!(enable_set(&hci, 25, 0), Some(SUCCESS));
+    let later = now.saturating_add(Time::from_millis(200));
+    assert!(advertise_events(&shared, later, 3).is_some());
+    assert!(read(&hci).is_none(), "the duration before the enable counted");
+    // Disabled by the host, the set ends without the event.
+    let off = LeSetExtAdvEnable::new(false, &[]);
+    assert_eq!(status_of(&hci, &off), Some(SUCCESS));
+    advertise_events(&shared, later, 10);
+    assert!(read(&hci).is_none());
 }

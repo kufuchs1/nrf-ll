@@ -29,8 +29,10 @@ Be clear about what has run where:
   ([`src/hci/trouble_tests.rs`](src/hci/trouble_tests.rs)): its initialisation, advertising, two links with ATT
   requests and responses in fragments, a malformed fragment sequence that leaves the link up, a key request refused
   without a bond and answered with one, the encryption and a key refresh, connection parameters, RSSI, PHY and data
-  length, and both ways of disconnecting, with the link layer's side played by the test. A complete TrouBLE peripheral with LE Secure Connections builds and links against
-  it ([`examples/trouble-peripheral`](examples/trouble-peripheral)). It has not run on a board yet.
+  length, both ways of disconnecting, and extended advertising with a timeout and with a number of events that ends
+  TrouBLE's `accept()`, with the link layer's side played by the test. A complete TrouBLE peripheral with LE Secure
+  Connections builds and links against it ([`examples/trouble-peripheral`](examples/trouble-peripheral)). It has not
+  run on a board yet.
 - **Builds and host tests, never on a chip:** the nRF52833, and LE Coded on it (the feature `coded-phy`).
 
 The first things to watch on a board are listed under [Bring-up](#bring-up).
@@ -179,14 +181,17 @@ Behaviour worth knowing:
 - **Legacy advertising** enabled again while it runs succeeds and changes nothing, as in Zephyr's controller. New
   advertising or scan response data during directed advertising is only kept, as `ADV_DIRECT_IND` carries none: high
   duty cycle directed advertising still ends 1.28 s after it was enabled, with Advertising Timeout (0x3C).
-- **Extended advertising** has one set: connectable undirected, or connectable directed at low duty cycle, without scan
-  response data. A duration or a maximum number of events is refused with 0x11, as the link layer advertises until a
-  central connects or the host stops it, and so is an interval range that does not reach 10.24 s or less; advertising
-  runs at the range's minimum. LE Set Extended Advertising Data takes up to 251 octets in one command, of which the
-  set holds the 245 (242 on the nRF51) LE Read Maximum Advertising Data Length reports; more gets Memory Capacity
-  Exceeded (0x07). Beside it the legacy advertising commands get Command Disallowed (0x0C), as
-  the specification has it for the mix; disabling legacy advertising succeeds. With TrouBLE, enable its feature
-  `extended-advertising` and advertise with `advertise_ext`.
+- **Extended advertising** has one set: connectable undirected, or connectable directed at low duty cycle, without
+  scan response data. An interval range that does not reach 10.24 s or less is refused with 0x11; advertising runs at
+  the range's minimum. A duration ends the set with LE Advertising Set Terminated and Advertising Timeout (0x3C), a
+  maximum number of events with Limit Reached (0x43), each with the completed events where the host set a maximum, as
+  the specification has them (Core, Vol 4, Part E, 7.8.56 and 7.7.65.18); enabling the set again while it runs starts
+  both again with the new values, as in Zephyr's controller, and new data keeps them. TrouBLE's `accept()` then ends
+  with its timeout, so `AdvertisementParameters::timeout` and `max_events` work with `advertise_ext`. LE Set Extended
+  Advertising Data takes up to 251 octets in one command, of which the set holds the 245 (242 on the nRF51) LE Read
+  Maximum Advertising Data Length reports; more gets Memory Capacity Exceeded (0x07). Beside it the legacy advertising
+  commands get Command Disallowed (0x0C), as the specification has it for the mix; disabling legacy advertising
+  succeeds. With TrouBLE, enable its feature `extended-advertising` and advertise with `advertise_ext`.
 - **Malformed packets.** A command's parameters are the octets its length octet names, as an H4
   transport frames them (Core, Vol 4, Part E, 5.4.1): octets after them are ignored, and a command whose length octet
   names more than its packet holds is not run but answered under its own opcode, where Zephyr's controller drops it
@@ -277,6 +282,10 @@ host side.
 - **Advertising:** legacy advertising on LE 1M with all five types, scan responses, the channel map and the filter
   accept list; or, with `extended-advertising`, an `ADV_EXT_IND` per primary channel pointing to one `AUX_ADV_IND` with
   up to 245 octets (242 on the nRF51) on LE 1M or LE 2M, and `AUX_CONNECT_REQ` answered within the interframe space.
+  Extended advertising can end on its own (`Link::advertise_limited`): after a duration from the start of its first
+  event, without starting an event that would not end within it, or after a number of events that ended without a
+  connection. The duration and the count start again when the host enables the advertising again; a change of its
+  data keeps them.
 - **Connections** as peripheral, with channel selection algorithm 1 or 2. Every LL control procedure a central starts
   is answered; the link layer starts the feature exchange, the PHY update to LE 2M (unless the central's features
   name neither LE 2M nor LE Coded) and, on request, the connection parameters request, data length, version exchange
@@ -430,6 +439,8 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
   application with several bonds keeps resolving each of them; LE Read Resolving List Size reports 9. The checks
   within the interframe space, of a scan request and of an `AUX_CONNECT_REQ`, try only the keys of the filter accept
   list's devices, or of the directed advertising's target, instead of every key in the list.
+- Extended advertising can end after a duration or a number of events (`Link::advertise_limited`), as LE Set Extended
+  Advertising Enable asks for, instead of running until a connection or the host's stop.
 - A wait in thread mode, such as a synchronous RNG fill of the host or an ECB block, ends with `SEV`, so the thread
   executor still runs a task whose wake its `WFE` took, and a synchronous RNG fill arms the data-ready interrupt before
   every sleep instead of once, so a byte the link layer's asynchronous fill takes no longer stalls it.

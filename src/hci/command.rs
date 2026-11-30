@@ -14,7 +14,7 @@ use super::{
     status,
 };
 #[cfg(feature = "extended-advertising")]
-use crate::{advertiser::DATA_MAX, radio::Phy};
+use crate::{advertiser::DATA_MAX, link::AdvLimits, radio::Phy};
 use crate::{
     advertiser::{Kind, privacy::RESOLVING_LIST_SIZE},
     connection::{FEATURES, VERSION},
@@ -440,13 +440,13 @@ impl<const PDU: usize> Hci<'_, PDU> {
                     self.state.lock(|state| state.adv_enabled = false);
                     return Ok(done(opcode, SUCCESS));
                 }
-                // The link layer advertises until a central connects or the
-                // host stops it: a set with a duration or a number of events
-                // is refused rather than run for longer.
-                if duration != 0 || events != 0 {
-                    return Err(UNSUPPORTED);
-                }
-                Ok(done(opcode, self.start_advertising()))
+                // The link layer ends the set after the duration or the
+                // number of events, and an enable of the set that runs starts
+                // both again (Core, Vol 4, Part E, 7.8.56), as in Zephyr's
+                // `ll_adv_enable` (`ull_adv.c`). The rules for high duty cycle
+                // directed advertising do not apply: the set has none.
+                let limits = AdvLimits::NONE.duration(duration).max_events(events);
+                Ok(done(opcode, self.start_advertising_by(|set, adv, _| self.link.advertise_limited(set, adv, limits))))
             },
             LE_READ_MAX_ADV_LENGTH => Ok(with_status(opcode, &DATA_MAX.saturating_cast::<u16>().to_le_bytes())),
             LE_READ_SETS => Ok(with_status(opcode, &[1])),
@@ -937,11 +937,21 @@ impl<const PDU: usize> Hci<'_, PDU> {
     }
 
     /// Starts advertising with the parameters and data the host set, or
-    /// gives the reason it does not start.
+    /// changes the advertising that runs to them, or gives the reason it
+    /// does not start.
     fn start_advertising(&self) -> u8 {
+        self.start_advertising_by(|params, adv, scan| self.link.advertise(params, adv, scan))
+    }
+
+    /// [`Self::start_advertising`] through `advertise`, which takes the
+    /// parameters, the advertising data and the scan response data.
+    fn start_advertising_by<Advertise>(&self, advertise: Advertise) -> u8
+    where
+        Advertise: FnOnce(&AdvParams, &[u8], &[u8]) -> Result<(), LinkError>,
+    {
         let (set, adv, scan) = self.state.lock(|state| (state.adv_params, state.adv_data, state.scan_data));
         let Some(params) = set else { return DISALLOWED };
-        let result = self.link.advertise(&params, adv.get(), scan.get());
+        let result = advertise(&params, adv.get(), scan.get());
         if result.is_ok() {
             self.state.lock(|state| state.adv_enabled = true);
         }

@@ -497,6 +497,16 @@ impl Planned {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[non_exhaustive]
 pub enum Event {
+    /// Advertising ended without a connection at one of the limits it
+    /// started with ([`Link::advertise_limited`]).
+    #[cfg(feature = "extended-advertising")]
+    AdvertisingLimit {
+        /// The advertising events sent where the limits name a number of
+        /// them, 0 otherwise.
+        events: u8,
+        /// The limit that ended it.
+        limit:  AdvLimit,
+    },
     /// High duty cycle directed advertising ended without a connection.
     AdvertisingTimeout,
     /// A central connected; [`Link::info`] has the details.
@@ -655,6 +665,51 @@ pub struct AclOut {
     pub llid:  Llid,
 }
 
+/// The limit that ended advertising.
+#[cfg(feature = "extended-advertising")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
+pub enum AdvLimit {
+    /// The duration passed: HCI's Advertising Timeout (0x3C).
+    Duration,
+    /// The advertising sent its number of events: HCI's Limit Reached
+    /// (0x43).
+    Events,
+}
+
+/// When advertising ends on its own, without a connection, as LE Set
+/// Extended Advertising Enable sets it ([`Link::advertise_limited`]).
+#[cfg(feature = "extended-advertising")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
+pub struct AdvLimits {
+    /// Time in units of 10 ms from the start of the first advertising
+    /// event; 0 for none. No event starts that would not end within it, and
+    /// the advertising ends when it has passed.
+    pub duration:   u16,
+    /// Advertising events after which the advertising ends; 0 for none.
+    pub max_events: u8,
+}
+
+#[cfg(feature = "extended-advertising")]
+impl AdvLimits {
+    /// No limit: the advertising runs until a central connects or the host
+    /// stops it.
+    pub const NONE: Self = Self { duration: 0, max_events: 0 };
+
+    /// With a duration in units of 10 ms; 0 for none.
+    #[inline]
+    #[must_use = "the limits are only built"]
+    pub const fn duration(self, duration: u16) -> Self { Self { duration, ..self } }
+
+    /// With a number of advertising events; 0 for none.
+    #[inline]
+    #[must_use = "the limits are only built"]
+    pub const fn max_events(self, max_events: u8) -> Self { Self { max_events, ..self } }
+}
+
 /// Advertising parameters.
 #[derive(Clone, Copy)]
 #[non_exhaustive]
@@ -785,9 +840,15 @@ pub(crate) enum LtkAnswer {
 }
 
 /// The addresses advertising puts on air, made outside the critical
-/// section when it starts ([`Link::advertise`]).
+/// section when it starts ([`Link::advertise`]), and with extended
+/// advertising the limits it starts with.
 #[derive(Clone, Copy)]
 pub(crate) struct OnAir {
+    /// The limits of an enable, which start again; `None` for a change of
+    /// the advertising, which keeps those that run, or advertising that
+    /// starts without any.
+    #[cfg(feature = "extended-advertising")]
+    pub limits: Option<AdvLimits>,
     /// Our address: the identity, or a resolvable private address.
     pub own:    Peer,
     /// The target of directed advertising: the peer's identity, or a
@@ -795,6 +856,80 @@ pub(crate) struct OnAir {
     #[cfg(feature = "directed-advertising")]
     pub target: Peer,
 }
+
+/// The limits of the advertising and how far it got.
+#[cfg(feature = "extended-advertising")]
+#[derive(Clone, Copy)]
+pub(crate) struct Limited {
+    /// Events sent, at most 255.
+    events: u8,
+    /// When the first event started, once one did.
+    first:  Option<Instant>,
+    /// The limits.
+    limits: AdvLimits,
+    /// The enable they belong to.
+    run:    Run,
+}
+
+#[cfg(feature = "extended-advertising")]
+impl Limited {
+    /// No limits, before the first enable.
+    pub(crate) const NONE: Self = Self { events: 0, first: None, limits: AdvLimits::NONE, run: Run(0) };
+
+    /// Starts an event at `now` that lasts up to `length`, and returns the
+    /// enable it counts towards; or returns the end of the advertising if
+    /// the event would not end within the duration. The first event starts
+    /// the duration.
+    pub(crate) fn begin(&mut self, now: Instant, length: Duration) -> Result<Run, Event> {
+        let first = *self.first.get_or_insert(now);
+        match self.deadline_from(first) {
+            Some(deadline) if now.saturating_add(length) > deadline => Err(self.end(AdvLimit::Duration)),
+            _ => Ok(self.run),
+        }
+    }
+
+    /// Counts an event that ended without a connection, if it ran under
+    /// `run`, the enable that runs: an event of an earlier enable does not
+    /// count towards this one's limits. Returns the end of the advertising
+    /// once it sent its number of events, and otherwise when its duration
+    /// ends, if it has one.
+    pub(crate) fn count(&mut self, run: Run) -> Result<Option<Instant>, Event> {
+        if run == self.run {
+            self.events = self.events.saturating_add(1);
+            if self.limits.max_events != 0 && self.events >= self.limits.max_events {
+                return Err(self.end(AdvLimit::Events));
+            }
+        }
+        Ok(self.first.and_then(|first| self.deadline_from(first)))
+    }
+
+    /// When the duration ends if the first event started at `first`.
+    fn deadline_from(&self, first: Instant) -> Option<Instant> {
+        (self.limits.duration != 0)
+            .then(|| first.saturating_add(Duration::from_millis(u64::from(self.limits.duration).saturating_mul(10))))
+    }
+
+    /// The end by `limit`. It names the events sent only where the host
+    /// limited their number, as `Num_Completed_Extended_Advertising_Events`
+    /// has them (Core, Vol 4, Part E, 7.7.65.18).
+    const fn end(&self, limit: AdvLimit) -> Event {
+        Event::AdvertisingLimit { events: if self.limits.max_events == 0 { 0 } else { self.events }, limit }
+    }
+
+    /// The limits for an enable of the advertising, which starts them
+    /// again: neither the time nor the events of the enable before count.
+    pub(crate) const fn restart(&mut self, limits: AdvLimits) {
+        *self = Self { events: 0, first: None, limits, run: Run(self.run.0.wrapping_add(1)) };
+    }
+
+    /// The enable the limits belong to.
+    pub(crate) const fn run(&self) -> Run { self.run }
+}
+
+/// An enable of advertising, which the events count towards.
+#[cfg(feature = "extended-advertising")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Run(u32);
 
 /// Host state kept by the link layer.
 struct HostState {
@@ -814,6 +949,9 @@ struct HostState {
     epoch:            u32,
     /// What the host learns about the current link.
     info:             Option<Info>,
+    /// The limits of the advertising and how far it got.
+    #[cfg(feature = "extended-advertising")]
+    limited:          Limited,
     /// The host's answer to the link's key request until the link layer
     /// takes it: whether it gave a key, which is then in [`Self::ltk_key`].
     ltk_answer:       Option<bool>,
@@ -913,6 +1051,8 @@ impl HostState {
             counters: Counters::NONE,
             epoch,
             info: None,
+            #[cfg(feature = "extended-advertising")]
+            limited: Limited::NONE,
             ltk_answer: None,
             ltk_key: [0; 16],
             ltk_pending: false,
@@ -1026,11 +1166,48 @@ impl Shared {
         self.state.lock(|state| (!state.connected && state.adv_enabled).then_some(state.adv))
     }
 
+    /// Counts an advertising event of the enable `run` that ended without
+    /// a connection towards the advertising's limits. Returns the end of the
+    /// advertising, which stops it, once it sent its number of events, and
+    /// otherwise when its duration ends, if it has one.
+    #[cfg(feature = "extended-advertising")]
+    pub(crate) fn advertising_event_sent(&self, run: Run) -> Result<Option<Instant>, Event> {
+        self.state.lock(|state| {
+            if !state.adv_enabled {
+                return Ok(None);
+            }
+            let counted = state.limited.count(run);
+            if counted.is_err() {
+                state.adv_enabled = false;
+            }
+            counted
+        })
+    }
+
     /// Passes a central's connection parameter request to the host, which
     /// answers with [`Link::reply_params`].
     pub(crate) fn ask_parameters(&self) {
         self.parameter_reply.reset();
         self.state.lock(|state| state.active_queries |= QUERY_REMOTE_PARAMETERS);
+    }
+
+    /// Starts an advertising event at `now` that lasts up to `length`, and
+    /// returns the enable it counts towards; or ends the advertising, if the
+    /// event would not end within its duration, and returns that end for
+    /// the host. The first event of an enable starts the duration.
+    #[cfg(feature = "extended-advertising")]
+    pub(crate) fn begin_advertising_event(&self, now: Instant, length: Duration) -> Result<Run, Event> {
+        self.state.lock(|state| {
+            // Advertising the host stopped meanwhile has no limits to end.
+            if !state.adv_enabled {
+                return Ok(state.limited.run());
+            }
+            let begun = state.limited.begin(now, length);
+            if begun.is_err() {
+                state.adv_enabled = false;
+            }
+            begun
+        })
     }
 
     /// Waits until the advertising settings change.
@@ -1733,6 +1910,35 @@ impl<'shared> Link<'shared> {
     #[inline]
     pub fn advertise(&self, params: &AdvParams, adv: &[u8], scan: &[u8]) -> Result<(), Error> {
         self.advertise_with(params, adv, scan, |key| OnAir {
+            #[cfg(feature = "extended-advertising")]
+            limits: None,
+            own: self.shared.own_address(key),
+            #[cfg(feature = "directed-advertising")]
+            target: self.shared.directed_target((params.private, params.kind, params.peer)),
+        })
+    }
+
+    /// [`Self::advertise`] until one of `limits` ends the advertising
+    /// without a connection, with [`Event::AdvertisingLimit`]: as LE Set
+    /// Extended Advertising Enable with a duration or a number of events
+    /// (Core, Vol 4, Part E, 7.8.56). The limits start again, also while
+    /// the advertising runs; [`Self::advertise`] keeps those of the
+    /// advertising that runs, as a change of its data does, and starts
+    /// advertising without any.
+    ///
+    /// The duration starts with the first advertising event. An event that
+    /// would not end within it does not start, and the advertising ends when
+    /// it has passed. The events count those that ended without a
+    /// connection.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::advertise`].
+    #[cfg(feature = "extended-advertising")]
+    #[inline]
+    pub fn advertise_limited(&self, params: &AdvParams, adv: &[u8], limits: AdvLimits) -> Result<(), Error> {
+        self.advertise_with(params, adv, &[], |key| OnAir {
+            limits: Some(limits),
             own: self.shared.own_address(key),
             #[cfg(feature = "directed-advertising")]
             target: self.shared.directed_target((params.private, params.kind, params.peer)),
@@ -1805,6 +2011,10 @@ impl<'shared> Link<'shared> {
             // address, starts with the link layer's first pass.
             #[cfg(feature = "directed-advertising")]
             state.target_expires.take();
+            #[cfg(feature = "extended-advertising")]
+            if let Some(limits) = addresses.limits.or_else(|| (!state.adv_enabled).then_some(AdvLimits::NONE)) {
+                state.limited.restart(limits);
+            }
             state.adv_enabled = true;
             Ok(())
         });

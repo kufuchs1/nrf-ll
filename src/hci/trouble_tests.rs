@@ -889,3 +889,69 @@ fn trouble_initialises_advertises_serves_gatt_and_encrypts_with_its_bond() {
     assert!(matches!(outcome, Either::Second(())), "the host stopped: {outcome:?}");
     check_responses(&log);
 }
+
+/// `TrouBLE`'s extended advertising with a timeout, and then with a number
+/// of events: the link layer ends the set when the limit is reached, and
+/// `accept()` ends with `TrouBLE`'s timeout, with no timer of the
+/// application.
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn trouble_s_advertising_with_a_timeout_or_a_number_of_events_ends_accept() {
+    use embassy_time::Instant;
+    use trouble_host::Error;
+
+    let shared = Shared::new();
+    let hci = Hci::<POOL>::sized(&shared);
+    let log = Mutex::new(RefCell::new(Vec::new()));
+    let controller: Controller<'_> = ExternalController::new(Recorder { hci: &hci, log: &log });
+    let mut resources: HostResources<DefaultPacketPool, 1, 2> = HostResources::new();
+    let stack = trouble_host::new(controller, &mut resources).set_random_address(Address::random(OURS)).build();
+    let (mut runner, mut peripheral) = (stack.runner(), stack.peripheral());
+    let length = Duration::from_millis(3);
+    let script = async {
+        assert_some!(wait_for!(shared.take_reset().then_some(())).await, "TrouBLE sent no Reset");
+        shared.complete_reset();
+        let limits = [
+            AdvertisementParameters { timeout: Some(Duration::from_millis(500)), ..AdvertisementParameters::default() },
+            AdvertisementParameters { max_events: Some(2), ..AdvertisementParameters::default() },
+        ];
+        for params in limits {
+            let mut handles = [AdvSet {
+                adv_handle:         AdvHandle::new(0),
+                duration:           HciDuration::from_u16(0),
+                max_ext_adv_events: 0,
+            }];
+            let set = AdvertisementSet {
+                params,
+                data: Advertisement::ExtConnectableNonscannableUndirected { adv_data: &ADV_DATA },
+                address: None,
+            };
+            let advertiser = assert_ok!(peripheral.advertise_ext(&[set], &mut handles).await, "no advertising");
+            check_advertising(&shared);
+            // The link layer's events: 100 ms apart from the first, until
+            // the duration or the number of events ends the set.
+            let first = Instant::from_secs(1);
+            let mut end = None;
+            for index in 0..10 {
+                let at = first.saturating_add(Duration::from_millis(index * 100));
+                let counted =
+                    shared.begin_advertising_event(at, length).and_then(|run| shared.advertising_event_sent(run));
+                if let Err(ended) = counted {
+                    end = Some(ended);
+                    break;
+                }
+            }
+            assert!(shared.try_push_event(assert_some!(end, "the set did not end")));
+            let patience = async {
+                for _ in 0..PATIENCE {
+                    yield_now().await;
+                }
+            };
+            let accepted = select(advertiser.accept(), patience).await;
+            assert!(matches!(accepted, Either::First(Err(Error::Timeout))), "accept() did not end with the set");
+        }
+    };
+    let outcome = block_on(select(runner.run(), script));
+    assert!(matches!(outcome, Either::Second(())), "the host stopped: {outcome:?}");
+    check_responses(&log);
+}

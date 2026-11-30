@@ -73,3 +73,23 @@ fn a_change_of_the_advertising_ends_the_sleep() {
     assert_eq!(sleep_over(&[Woken::Changed]), (false, 0, 1));
     assert_eq!(sleep_over(&[Woken::Maintenance, Woken::Changed]), (false, 1, 2));
 }
+
+/// The sleep after an advertising event lasts to the next event, unless that
+/// event would not end within the advertising's duration: then it lasts to
+/// the end of the duration, also across the wrap of the clock.
+#[cfg(feature = "extended-advertising")]
+#[test]
+fn the_sleep_ends_with_the_duration_before_an_event_that_would_outlast_it() {
+    let length = Micros(3000);
+    for next in [At(1_000_000), At(u32::MAX - 1000)] {
+        assert_eq!(wake_within(next, None, length), next.after(SETUP));
+        // An event that ends with the duration is slept to.
+        assert_eq!(wake_within(next, Some(next.after(length)), length), next.after(SETUP));
+        assert_eq!(wake_within(next, Some(next.after(Micros(9000))), length), next.after(SETUP));
+        // One that would end after it is not.
+        let short = next.after(Micros(2999));
+        assert_eq!(wake_within(next, Some(short), length), short.after(SETUP));
+        let before = next.before(Micros(500_000));
+        assert_eq!(wake_within(next, Some(before), length), before.after(SETUP));
+    }
+}
