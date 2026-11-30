@@ -2917,9 +2917,11 @@ impl Connection {
     /// ([`Event::supersedes`]), so that updates the central makes one after
     /// the other while the host is blocked take one place: the host learns
     /// the state they left, and still gets one parameter event per update
-    /// ([`Self::updates_owed`]). Zephyr likewise goes on with the central's
-    /// procedures while their notifications wait (`RP_CU_STATE_WAIT_NTF_AVAIL`
-    /// in `ull_llcp_conn_upd.c`).
+    /// ([`Self::updates_owed`]). Zephyr's peripheral keeps each update PDU's
+    /// own receive buffer as its notification (`llcp_rx_node_retain` in
+    /// `ull_llcp_conn_upd.c`), so that the host holds up its procedures
+    /// neither; with a bounded set of places, this side merges the waiting
+    /// reports instead.
     pub(crate) fn notify(&mut self, event: Event, shared: &Shared) {
         if let Some(index) =
             self.notifications.iter().position(|slot| slot.is_some_and(|retained| event.supersedes(&retained)))

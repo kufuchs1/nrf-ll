@@ -307,8 +307,9 @@ host side.
   Hardware Failure (0x03). A newer report of the connection parameters, the PHYs or the data lengths takes the place
   of one of its kind and status that still waits, so that the central may update the link as often as it likes
   meanwhile: the host learns the state the updates left, and still gets one Connection Update Complete per update,
-  each with the parameters in use. Zephyr likewise goes on with the central's procedures while their notification
-  waits for a buffer.
+  each with the parameters in use. Zephyr's peripheral keeps each update PDU's own receive buffer as its notification
+  (`llcp_rx_node_retain`), so that the host holds up its procedures neither; with a bounded set of places, nrf-ll
+  merges the waiting reports instead.
 - **Peripheral latency** is used only while the link is quiet: not during the first second, not within 200 ms or 8
   events after a payload in either direction, and not while the host holds it off. After an event in which it heard
   nothing, the link layer listens at every event until it hears the central again, as Zephyr does.
