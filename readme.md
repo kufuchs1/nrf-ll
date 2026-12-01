@@ -253,13 +253,14 @@ The link layer's security does not depend on the host, and the transport keeps i
   (`pdu_is_any_reject`). It ends that procedure as at any other time, nothing answers it, and the encryption procedure
   goes on; one that names nothing of ours that runs still ends the link. It is taken plain as well, while encryption
   pauses and during a key refresh, as in Zephyr: a central that answers our request after its `LL_PAUSE_ENC_RSP`
-  answers it plain, and the pause, `LL_ENC_REQ` and `LL_TERMINATE_IND` there are no more authenticated. A host without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing,
-  0x06), and the link goes on unencrypted with no Encryption Change for the host, which gave the answer itself (as
-  Zephyr; Core, Vol 6, Part D, 6.7); after a pause the link layer ends the link with `LL_TERMINATE_IND` and 0x06
-  instead (5.1.3.1), which the host learns from Disconnection Complete with that reason once the central acknowledges
-  it or keeps the link alive until the termination's deadline, a supervision timeout after it was queued; the
-  encryption procedure's own timeout no longer runs then. The key request reaches the host only after the link's
-  connection complete event, also when a full event queue held that event back.
+  answers it plain, and the pause, `LL_ENC_REQ` and `LL_TERMINATE_IND` there are no more authenticated. A host
+  without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing, 0x06), and the link goes on unencrypted
+  with no Encryption Change for the host, which gave the answer itself (as Zephyr; Core, Vol 6, Part D, 6.7); after a
+  pause the link layer ends the link with `LL_TERMINATE_IND` and 0x06 instead (5.1.3.1), which the host learns from
+  Disconnection Complete with that reason once the central acknowledges it or keeps the link alive until the
+  termination's deadline, a supervision timeout after it was queued; the encryption procedure's own timeout no longer
+  runs then. The key request reaches the host only after the link's connection complete event, also when a full event
+  queue held that event back.
 - **Keys.** The long term key of LE Long Term Key Request Reply goes to the link layer, which overwrites it once the
   session key is derived, or when the link ends. The session key, IVs and CCM state are overwritten when the link
   ends, the resolving list's identity resolving keys when the host removes them or on a reset. The transport overwrites
@@ -433,8 +434,8 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
   counting that timeout from the last packet before the instant.
 - An `LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND` or `LL_REJECT_IND` for a procedure of ours that arrives while the
   central's encryption procedure runs ends that procedure instead of the link (the unknown response as Core, Vol 6,
-  Part B, 5.1.3.1 says, the rejections as Zephyr's `ull_cp_rx` takes them), within the limits above (plain only on
-  the first start); an unknown response that names the central's own PHY procedure no longer ends it.
+  Part B, 5.1.3.1 says, the rejections as Zephyr's `ull_cp_rx` takes them), within the limits above, plain or
+  encrypted in every phase; an unknown response that names the central's own PHY procedure no longer ends it.
 - A PDU the encryption procedure does not allow ends the link with MIC Failure (0x3D) instead of 0x24.
 - An encryption event the link layer held back for lack of room is queued before the link's end is reported, and
   holds back the next key request, so the kind of each start stays with its event.
@@ -475,6 +476,9 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
 - `Info::local_generated` tells whether our address on the air is a resolvable private address the link layer made,
   rather than the random address the host set (`Link::set_identity`, now the address advertising goes out from: the
   device's for legacy advertising, the set's own for extended advertising).
+- `IdentityAddress::new` also refuses a static random address whose 46 random bits are all 0 or all 1, such as the
+  all-ones address erased flash reads as (Core, Vol 6, Part B, 1.3.2.1). LE Add Device To Resolving List checks only
+  the kind, public or static random, so TrouBLE's zero entry is still taken.
 - A wait in thread mode, such as a synchronous RNG fill of the host or an ECB block, ends with `SEV`, so the thread
   executor still runs a task whose wake its `WFE` took, and a synchronous RNG fill arms the data-ready interrupt before
   every sleep instead of once, so a byte the link layer's asynchronous fill takes no longer stalls it.

@@ -230,22 +230,31 @@ impl Peer {
 }
 
 /// An identity address: a [`Peer`] that is a public address, or a static
-/// random one (the two most significant bits set), and not zero.
+/// random one, and not zero.
+///
+/// A static random address has its two most significant bits set, and of its
+/// 46 random bits at least one 0 and at least one 1 (Core, Vol 6, Part B,
+/// 1.3.2.1).
 ///
 /// A bond keeps only such an address: a resolvable or non-resolvable private
-/// address changes, so a bond with it would not find the central again, and
-/// the zero address is what erased flash or a missing identity reads as.
+/// address changes, so a bond with it would not find the central again, the
+/// zero address is what a missing identity reads as, and the static random
+/// address of all ones what erased flash reads as.
 #[derive(Clone, Copy, Eq)]
 #[derive_const(PartialEq)]
 pub struct IdentityAddress(Peer);
 
 impl IdentityAddress {
-    /// `peer` as an identity address, or `None` if it is zero, or random
-    /// but not static.
+    /// `peer` as an identity address, or `None` if it is zero, random but
+    /// not static, or static with its random bits all 0 or all 1.
     #[inline]
     #[must_use = "the address is only checked"]
     pub const fn new(peer: Peer) -> Option<Self> {
-        if peer.address == [0; ADDRESS_LEN] || !identity_kind(peer) { None } else { Some(Self(peer)) }
+        if peer.address == [0; ADDRESS_LEN] || !identity_kind(peer) || peer.random && !mixed_random_bits(peer.address) {
+            None
+        } else {
+            Some(Self(peer))
+        }
     }
 
     /// The address with its type.
@@ -607,6 +616,16 @@ pub(crate) const fn identity_kind(peer: Peer) -> bool {
     !peer.random || top & STATIC_RANDOM == STATIC_RANDOM
 }
 
+/// Whether the 46 random bits of a static random `address`, all but its two
+/// most significant, hold at least one 0 and at least one 1.
+const fn mixed_random_bits(address: [u8; ADDRESS_LEN]) -> bool {
+    const RANDOM_TOP: u8 = !STATIC_RANDOM;
+    let [first, second, third, fourth, fifth, top] = address;
+    let any = first | second | third | fourth | fifth | top & RANDOM_TOP;
+    let all = first & second & third & fourth & fifth & (top | STATIC_RANDOM);
+    any != 0 && all != u8::MAX
+}
+
 /// A received data channel map with its reserved bits, 37 to 39, cleared:
 /// what a `CONNECT_IND`, `AUX_CONNECT_REQ` or `LL_CHANNEL_MAP_IND` names
 /// and the link stores, so that only the 37 data channels count.
@@ -825,10 +844,11 @@ mod tests {
     #[cfg(feature = "extended-advertising")]
     const OWN: Peer = Peer::new([1, 2, 3, 4, 5, 6], true);
 
-    /// An identity address is public or static random, and not zero: the
-    /// zero address is no device's identity, whatever its type.
+    /// An identity address is public or static random with mixed random bits,
+    /// and not zero: the zero address is no device's identity, whatever its
+    /// type.
     #[test]
-    fn an_identity_address_is_public_or_static_random_and_not_zero() {
+    fn an_identity_address_is_public_or_static_random_with_mixed_random_bits_and_not_zero() {
         assert!(IdentityAddress::new(Peer::new([1, 2, 3, 4, 5, 6], false)).is_some());
         assert!(IdentityAddress::new(Peer::new([1, 2, 3, 4, 5, 0xC6], true)).is_some());
         assert_eq!(IdentityAddress::valid(Peer::new([7; 6], false)).peer(), Peer::new([7; 6], false));
@@ -837,6 +857,15 @@ mod tests {
         assert!(IdentityAddress::new(Peer::new([1, 2, 3, 4, 5, 0x06], true)).is_none());
         assert!(IdentityAddress::new(Peer::new([0; 6], false)).is_none());
         assert!(IdentityAddress::new(Peer::new([0; 6], true)).is_none());
+        // A static address needs a 0 and a 1 among its 46 random bits: not
+        // all ones, which erased flash reads as, nor all zeros.
+        assert!(IdentityAddress::new(Peer::new([0xFF; 6], true)).is_none());
+        assert!(IdentityAddress::new(Peer::new([0, 0, 0, 0, 0, 0xC0], true)).is_none());
+        assert!(IdentityAddress::new(Peer::new([1, 0, 0, 0, 0, 0xC0], true)).is_some());
+        assert!(IdentityAddress::new(Peer::new([0, 0, 0, 0, 0, 0xC1], true)).is_some());
+        assert!(IdentityAddress::new(Peer::new([0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], true)).is_some());
+        assert!(IdentityAddress::new(Peer::new([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE], true)).is_some());
+        assert!(IdentityAddress::new(Peer::new([0xFF; 6], false)).is_some());
         // Of an identity's kind, the zero address too.
         assert!(identity_kind(Peer::new([0; 6], false)));
         assert!(!identity_kind(Peer::new([1, 2, 3, 4, 5, 0x46], true)));
