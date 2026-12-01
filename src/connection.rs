@@ -3511,9 +3511,7 @@ impl Connection {
             let window = self.window();
             // An anchor that passed during a flash pause is skipped, as with
             // latency; a transmit window is searched in the miss path below.
-            if matches!(self.expect, Expect::Anchor) && window.enable.reached_by(clock.now()) {
-                self.stats.skipped = self.stats.skipped.wrapping_add(1);
-                self.counter = self.counter.wrapping_add(1);
+            if self.skip_passed(window.enable, clock.now(), false) {
                 continue;
             }
             shared.reset_wakeup();
@@ -3572,8 +3570,7 @@ impl Connection {
             if let Some(reason) = self.abort {
                 break Ended::Error(reason);
             }
-            if !clock.ensure_crystal().await && window.enable.reached_by(clock.now()) {
-                self.skip_event();
+            if !clock.ensure_crystal().await && self.skip_passed(window.enable, clock.now(), true) {
                 continue;
             }
             radio.set_channel(channel);
@@ -3718,14 +3715,26 @@ impl Connection {
         }
     }
 
-    /// Skips the current event, whose radio start passed before the crystal
-    /// ran: counted as skipped, and a transmit window still expected moves
-    /// to the next event with the counter, as for a window missed, so that
-    /// the window of each event stays one interval after the last.
+    /// Skips the current event: counted as skipped, and a transmit window
+    /// still expected moves to the next event with the counter, as for a
+    /// window missed, so that the window of each event stays one interval
+    /// after the last.
     const fn skip_event(&mut self) {
         self.stats.skipped = self.stats.skipped.wrapping_add(1);
         self.counter = self.counter.wrapping_add(1);
         self.pass_window();
+    }
+
+    /// Skips the current event if its radio start `enable` passed by `now`:
+    /// at the loop top only an anchor, which passed during a flash pause, and
+    /// once the crystal ran late (`crystal_late`) a transmit window too.
+    /// Whether it skipped.
+    const fn skip_passed(&mut self, enable: At, now: At, crystal_late: bool) -> bool {
+        let skip = (crystal_late || matches!(self.expect, Expect::Anchor)) && enable.reached_by(now);
+        if skip {
+            self.skip_event();
+        }
+        skip
     }
 
     /// Passes the events from the current one up to `to` without listening,

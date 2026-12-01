@@ -4035,7 +4035,13 @@ fn a_skipped_event_moves_the_transmit_window_with_the_counter() {
         Expect::Anchor => At(0),
     };
     assert_ne!(start, At(0), "a new link expects its transmit window");
-    link.skip_event();
+    // The loop top leaves a window whose start passed to the miss path, and
+    // a late crystal skips it only once its start passed.
+    let enable = link.window().enable;
+    assert!(!link.skip_passed(enable, enable.after(Micros(1)), false));
+    assert!(!link.skip_passed(enable, At(enable.0.wrapping_sub(1)), true));
+    assert_eq!((link.counter, link.stats.skipped), (0, 0));
+    assert!(link.skip_passed(enable, enable, true));
     assert_eq!((link.counter, link.stats.skipped), (1, 1));
     assert!(matches!(link.expect, Expect::Window { start: next, size: _ } if next == start.after(link.interval)));
     // Skipped or missed, events 0 to 5 are the six windows.
@@ -4055,7 +4061,8 @@ fn a_skipped_event_moves_the_transmit_window_with_the_counter() {
     // Once the anchor is known, a skip moves only the counter.
     let mut anchored = latent(false);
     let expect = anchored.window_at(anchored.counter.wrapping_add(1));
-    anchored.skip_event();
+    let passed = anchored.window().enable;
+    assert!(anchored.skip_passed(passed, passed, false));
     assert!(matches!(anchored.expect, Expect::Anchor));
     assert_eq!(anchored.window().enable, expect.enable);
 }
