@@ -4,7 +4,7 @@
 //! document, the turnaround timing of Zephyr's Nordic HAL for this chip, its
 //! transmit power levels and its 8-bit TIFS register.
 
-use super::RadioFix;
+use super::{Codes, RadioFix};
 use crate::radio::Phy;
 use embassy_nrf::pac::RADIO;
 
@@ -18,8 +18,8 @@ pub const ANOMALY_192: Option<usize> = Some(0x4000_0C34);
 /// `hal_radio_tx_power_floor` for this chip (`radio_nrf52832.h`) skips it
 /// too, and its `hal_radio_tx_power_min_get` gives -40 dBm.
 pub const LEVELS_DBM: [i8; 9] = [-40, -20, -16, -12, -8, -4, 0, 3, 4];
-/// The radio fix by revision, which [`super::radio_trim`] applies once the
-/// radio is powered ([`radio_fix`]).
+/// The radio fix by part and revision code, which [`super::radio_trim`]
+/// applies once the radio is powered ([`radio_fix`]).
 pub const RADIO_FIX: Option<RadioFix> = Some(radio_fix);
 /// The workaround for anomalies 102, 106 and 107: bit 0 of `0x4000_1774`
 /// cleared and bit 24 set, as Zephyr's `hal_radio_reset`
@@ -38,10 +38,11 @@ pub const HFXO_DEBOUNCE: Option<(usize, u32)> = None;
 #[cfg(feature = "defmt")]
 pub const fn log_registers() {}
 
-/// The radio fix of the revision `revision` (nrfx's code `var2`,
-/// [`super::REVISION`]): the register, the bits to clear and the bits to
-/// set, or `None`, exactly as nrfx's errata checks for the nRF52832
-/// (`nrf52_erratas.h`) choose:
+/// The radio fix of the chip with the codes `codes` ([`Codes`]): the
+/// register, the bits to clear and the bits to set, or `None`, exactly as
+/// nrfx's errata checks for the nRF52832 (`nrf52_erratas.h`) choose. Every
+/// check finds an nRF52832 only with the part code 0x06; by the revision code
+/// then:
 ///
 /// - Code 0x03: none of anomalies 102, 106, 107 and 182, and nothing to write.
 /// - Codes 0x04 and 0x05: anomaly 102 (PAYLOAD and END may not come after
@@ -56,15 +57,23 @@ pub const fn log_registers() {}
 ///   enable bit is set, which nrfx's `SystemInit` does, gated on
 ///   `nrf52_errata_182` ([`FIX_182`]).
 ///
+/// Where the FICR's part word is erased, the checks of anomalies 102, 106
+/// and 107 take both codes from the ROM table ([`Codes::RomTable`]) and the
+/// check of anomaly 182 finds no nRF52832: the workaround on codes 0x04 and
+/// 0x05, and nothing on every other. Any other part code gets nothing.
+///
 /// No `SystemInit` runs under Embassy, and embassy-nrf writes neither
 /// register.
 #[inline]
 #[must_use = "the fix is only chosen"]
-const fn radio_fix(revision: u32) -> Option<(usize, u32, u32)> {
-    match revision {
-        0x03 => None,
-        0x04 | 0x05 => Some(WORKAROUND_102_106_107),
-        _ => Some(FIX_182),
+const fn radio_fix(codes: Codes) -> Option<(usize, u32, u32)> {
+    match codes {
+        Codes::Ficr { part: 0x06, revision: 0x03 } => None,
+        Codes::Ficr { part: 0x06, revision: 0x04 | 0x05 } | Codes::RomTable { part: 0x06, revision: 0x04 | 0x05 } => {
+            Some(WORKAROUND_102_106_107)
+        },
+        Codes::Ficr { part: 0x06, revision: _ } => Some(FIX_182),
+        Codes::Ficr { part: _, revision: _ } | Codes::RomTable { part: _, revision: _ } => None,
     }
 }
 
@@ -116,22 +125,46 @@ pub const fn tx_ready_ns(phy: Phy) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{LEVELS_DBM, radio_fix};
+    use super::{Codes, LEVELS_DBM, radio_fix};
     use crate::{chip::txpower, radio::Phy};
     use embassy_nrf::pac::radio::vals::Txpower;
 
-    /// nrfx's table for the nRF52832 (`nrf52_erratas.h`, by `var2`): nothing
-    /// on code 0x03, Zephyr's workaround for anomalies 102, 106 and 107 on
-    /// 0x04 and 0x05, and the anomaly 182 enable bit on 0x06, 0x07 and every
-    /// later code, as `nrf52_errata_182` defaults to true.
+    /// nrfx's table for the nRF52832 (`nrf52_erratas.h`): with the part code
+    /// 0x06 in the FICR, nothing on revision code 0x03, Zephyr's workaround
+    /// for anomalies 102, 106 and 107 on 0x04 and 0x05, and the anomaly 182
+    /// enable bit on 0x06, 0x07 and every later code, as `nrf52_errata_182`
+    /// defaults to true.
     #[test]
     fn each_revision_code_gets_the_radio_fix_of_nrfx_s_errata_table() {
-        assert_eq!(radio_fix(0x03), None);
+        let ficr = |revision| radio_fix(Codes::Ficr { part: 0x06, revision });
+        assert_eq!(ficr(0x03), None);
         for revision in [0x04, 0x05] {
-            assert_eq!(radio_fix(revision), Some((0x4000_1774, 0x01, 0x0100_0000)), "{revision:#04x}");
+            assert_eq!(ficr(revision), Some((0x4000_1774, 0x01, 0x0100_0000)), "{revision:#04x}");
         }
         for revision in [0x06, 0x07, 0x08, 0xFFFF_FFFF] {
-            assert_eq!(radio_fix(revision), Some((0x4000_173C, 0, 0x400)), "{revision:#04x}");
+            assert_eq!(ficr(revision), Some((0x4000_173C, 0, 0x400)), "{revision:#04x}");
+        }
+    }
+
+    /// nrfx's checks find an nRF52832 only with the part code 0x06: another
+    /// part code in the FICR gets nothing on every revision code. With the
+    /// FICR's part word erased, the codes from the ROM table give the
+    /// workaround on revision codes 0x04 and 0x05 and nothing else, as the
+    /// check of anomaly 182 then finds no nRF52832.
+    #[test]
+    fn only_the_part_code_of_the_nrf52832_gets_a_radio_fix() {
+        for part in [0x00, 0x05, 0x07, 0xFFFF_FFFF] {
+            for revision in [0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0xFFFF_FFFF] {
+                assert_eq!(radio_fix(Codes::Ficr { part, revision }), None, "{part:#04x} {revision:#04x}");
+            }
+        }
+        for revision in [0x04, 0x05] {
+            let codes = Codes::RomTable { part: 0x06, revision };
+            assert_eq!(radio_fix(codes), Some((0x4000_1774, 0x01, 0x0100_0000)), "{revision:#04x}");
+            assert_eq!(radio_fix(Codes::RomTable { part: 0x05, revision }), None, "{revision:#04x}");
+        }
+        for revision in [0x00, 0x03, 0x06, 0x07, 0x0F] {
+            assert_eq!(radio_fix(Codes::RomTable { part: 0x06, revision }), None, "{revision:#04x}");
         }
     }
 

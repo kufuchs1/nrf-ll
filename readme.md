@@ -401,9 +401,11 @@ Each is off by default but `nrf52832` and `hci`:
 ## The chips
 
 **nRF52832.** The reference: it shares its code with the nRF52833 ([`src/chip/nrf52.rs`](src/chip/nrf52.rs)). Every
-revision is covered as nrfx's errata table (`nrf52_erratas.h`) has it, by the revision code at FICR `0x1000_0134`:
-code 0x03 needs nothing, codes 0x04 and 0x05 get the workaround for anomalies 102, 106 and 107 that Zephyr's
-`hal_radio_reset` writes, and 0x06, 0x07 and later codes the anomaly 182 bit that enables their silicon fix
+revision is covered as nrfx's errata table (`nrf52_erratas.h`) has it, by the part code at FICR `0x1000_0130`, which
+must be 0x06, and the revision code at FICR `0x1000_0134`: code 0x03 needs nothing, codes 0x04 and 0x05 get the
+workaround for anomalies 102, 106 and 107 that Zephyr's `hal_radio_reset` writes, and 0x06, 0x07 and later codes the
+anomaly 182 bit that enables their silicon fix. Where the part word is erased, both codes come from the ROM table at
+`0xF000_0FE0` and `0xF000_0FE8`, and only codes 0x04 and 0x05 get the workaround; any other part code gets nothing
 ([`src/chip/nrf52832.rs`](src/chip/nrf52832.rs)).
 
 **nRF52833.** Same code, with its own errata handling, turnaround timing from Zephyr's `radio_nrf52833.h`, a receiver

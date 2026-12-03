@@ -101,10 +101,20 @@ const AMLI_RAMPRI: [(usize, u32); 14] = [
     (0x4000_0E30, u32::MAX), // PDM
     (0x4000_0E34, u32::MAX), // PWM
 ];
+/// FICR word that nrfx's errata checks read as `var1`, the part code, on
+/// every nRF52 chip (`nrf52_erratas.h`): 0x06 on the nRF52832, and erased
+/// (`0xFFFF_FFFF`) on the earliest nRF52832 samples, whose errata checks
+/// read the ROM table instead ([`ROM_PART`], [`ROM_REVISION`]).
+const PART: usize = 0x1000_0130;
 /// FICR word that nrfx's errata checks read as `var2`, the revision code,
-/// on every nRF52 chip (`nrf52_erratas.h`; `var1` at `0x1000_0130` is the
-/// part): [`variant::RADIO_FIX`] chooses by it.
+/// beside [`PART`]: [`variant::RADIO_FIX`] chooses by both.
 const REVISION: usize = 0x1000_0134;
+/// ROM table word whose low byte nrfx's checks of anomalies 102, 106 and
+/// 107 read as the part code where [`PART`] is erased.
+const ROM_PART: usize = 0xF000_0FE0;
+/// ROM table word whose bits 4 to 7 nrfx's checks of anomalies 102, 106
+/// and 107 read as the revision code where [`PART`] is erased.
+const ROM_REVISION: usize = 0xF000_0FE8;
 /// Time the high frequency crystal gets to start before TIMER0 restarts, at
 /// first: the nRF52832's 32 MHz crystal typically starts in about 360 us.
 /// The nRF52833 starts the same way, from the same lead; its crystal's start
@@ -169,10 +179,33 @@ pub const TX_CHAIN_NS: u32 = 600;
 /// RADIO MAXLEN bounds radio DMA but does not rewrite that field for the CCM.
 pub const SCRATCH_LEN: usize = 16_usize.strict_add(255);
 
-/// A radio fix by revision ([`radio_trim`]): from nrfx's revision code
-/// ([`REVISION`]), the register, the bits to clear and the bits to set, or
-/// `None` where the revision needs none.
-pub type RadioFix = fn(u32) -> Option<(usize, u32, u32)>;
+/// The part and revision codes of the chip, as nrfx's errata checks
+/// (`nrf52_erratas.h`) read them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codes {
+    /// From the FICR ([`PART`], [`REVISION`]), where the part word is not
+    /// erased.
+    Ficr {
+        /// The part code, `var1`.
+        part:     u32,
+        /// The revision code, `var2`.
+        revision: u32,
+    },
+    /// From the ROM table ([`ROM_PART`], [`ROM_REVISION`]), where the FICR's
+    /// part word is erased: only the checks of anomalies 102, 106 and 107
+    /// read it, and the check of anomaly 182 then finds no nRF52832.
+    RomTable {
+        /// The part code, the low byte of [`ROM_PART`].
+        part:     u32,
+        /// The revision code, bits 4 to 7 of [`ROM_REVISION`].
+        revision: u32,
+    },
+}
+
+/// A radio fix by chip codes ([`radio_trim`]): from nrfx's part and
+/// revision codes ([`Codes`]), the register, the bits to clear and the bits
+/// to set, or `None` where the chip needs none.
+pub type RadioFix = fn(Codes) -> Option<(usize, u32, u32)>;
 
 /// Sets the CCM mode for a packet on `phy`, in the extended length mode.
 ///
@@ -278,15 +311,22 @@ pub fn log_identity() {
 /// Applies, after the radio was powered, the radio fix of the chip built for
 /// and its revision ([`variant::RADIO_FIX`]): on the nRF52832 the workaround
 /// for anomalies 102, 106 and 107 or the anomaly 182 enable bit, as nrfx's
-/// errata table chooses by the revision code, on the nRF52833 nothing. The
-/// radio loses it whenever it is powered down.
+/// errata table chooses by the part and revision codes ([`Codes`]), on the
+/// nRF52833 nothing. The radio loses it whenever it is powered down.
 #[inline]
 pub fn radio_trim() {
     let Some(fix) = variant::RADIO_FIX else { return };
-    // SAFETY: a word-aligned FICR word, which nrfx reads for its errata
-    // checks on every nRF52 chip.
-    let revision = unsafe { read_volatile(with_exposed_provenance::<u32>(REVISION)) };
-    let Some((address, clear, set)) = fix(revision) else { return };
+    // SAFETY: word-aligned FICR and ROM table words, which nrfx reads for
+    // its errata checks on the nRF52832, the ROM table only where the
+    // FICR's part word is erased.
+    let read = |address: usize| unsafe { read_volatile(with_exposed_provenance::<u32>(address)) };
+    let part = read(PART);
+    let codes = if part == u32::MAX {
+        Codes::RomTable { part: read(ROM_PART) & 0xFF, revision: (read(ROM_REVISION) & 0xF0).strict_shr(4) }
+    } else {
+        Codes::Ficr { part, revision: read(REVISION) }
+    };
+    let Some((address, clear, set)) = fix(codes) else { return };
     let register = with_exposed_provenance_mut::<u32>(address);
     // SAFETY: a word-aligned RADIO register, which Nordic documents for the
     // workaround of anomalies 102, 106 and 107 or the fix of anomaly 182.
