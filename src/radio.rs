@@ -55,6 +55,10 @@ const CRC_POLY: u32 = 0x0000_065B;
 const IFS_US: u8 = 150;
 /// Length field size in bits.
 pub(crate) const LENGTH_BITS: u8 = 8;
+/// Whether the radio has LE 2M: on the nRF52832 and the nRF52833, not on
+/// the nRF51. A host chooses the PHYs it asks for, such as an extended
+/// advertising set's secondary PHY, by it.
+pub const PHY_2M: bool = chip::PHY_2M;
 /// Whether the answer within the interframe space sets the next turnaround.
 ///
 /// It does so right after its packet pointer with the nRF51's own

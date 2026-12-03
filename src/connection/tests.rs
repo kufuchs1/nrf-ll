@@ -10,14 +10,14 @@ mod fuzz;
 mod unknown;
 
 use super::{encryption::KeyLookup, *};
+#[cfg(feature = "hci")] use crate::hci::Hci;
 use crate::{
     channel::Hopping,
-    hci::Hci,
     link::{self, Epoch, Link, ParamRange},
-    pdu::{BUFFER_LEN, Peer},
+    pdu::BUFFER_LEN,
 };
 use alloc::{vec, vec::Vec};
-use core::{iter::from_fn, ops::RangeInclusive};
+use core::{iter::from_fn, ops::RangeInclusive, pin::Pin};
 
 /// The connection request of the tests' connections: `CONNECT_IND`
 /// parameters, window offset 0 and size 1.
@@ -42,23 +42,19 @@ const REQUEST: ConnectInd = ConnectInd {
 /// the PDU it names.
 const OURS: [u8; 5] = [OP_PERIPHERAL_FEATURE_REQ, OP_PHY_REQ, OP_LENGTH_REQ, OP_CONNECTION_PARAM_REQ, OP_PING_REQ];
 
-/// The phases of the encryption start and pause procedures in which a
-/// refusal of the central (`LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND`,
-/// `LL_REJECT_IND`), as the phase receives it, may end a procedure of ours on
-/// the first start: from the central's `LL_ENC_REQ` on, plain or encrypted,
-/// and while encryption pauses, encrypted.
-const TAKES_REFUSAL: [Phase; 5] = [
+/// The phases of the encryption start and pause procedures, in each of
+/// which a refusal of the central (`LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND`,
+/// `LL_REJECT_IND`), as the phase receives it, plain or encrypted, may end a
+/// procedure of ours.
+const TAKES_REFUSAL: [Phase; 7] = [
     Phase::AwaitingEntropy(KeyLookup { ediv: [0; 2], rand: [0; 8] }),
     Phase::AwaitingKey(KeyLookup { ediv: [0; 2], rand: [0; 8] }, true),
     Phase::Starting,
     Phase::AwaitingStartResponse,
     Phase::Pausing,
+    Phase::AwaitingPauseResponse,
+    Phase::Paused,
 ];
-
-/// The phases of the pause procedure in which the central's packets come
-/// plain on a link that was encrypted: a refusal there is as unexpected as
-/// any other PDU.
-const REFUSES_PLAIN: [Phase; 2] = [Phase::AwaitingPauseResponse, Phase::Paused];
 
 /// What a test sets up on a connection before the central's PDU comes.
 type Prepare = fn(&mut Connection);
@@ -967,11 +963,11 @@ fn a_pause_needs_an_encrypted_request_and_a_plain_answer() {
 /// ours that crossed its request (taken as Zephyr's `ull_cp_rx` takes any
 /// rejection; Core, Vol 6, Part B, 5.1.3.1 names only the unknown
 /// response): the rejection ends our procedure, nothing answers it, and the
-/// link and the encryption procedure go on. A rejection of a procedure that
-/// does not run is as unexpected as any other PDU there and ends the link with
-/// a MIC failure, and so does a plain one on a link that was encrypted before:
-/// while encryption pauses, and during a key refresh until our
-/// `LL_START_ENC_REQ`.
+/// link and the encryption procedure go on, also where it comes plain on a
+/// link that was encrypted before: while encryption pauses, and during a key
+/// refresh until our `LL_START_ENC_REQ`, as the central answers after its
+/// `LL_PAUSE_ENC_RSP`. A rejection of a procedure that does not run is as
+/// unexpected as any other PDU there and ends the link with a MIC failure.
 #[test]
 fn a_rejection_of_our_procedure_is_taken_while_encryption_starts_or_pauses() {
     let param_rejections = [&[OP_REJECT_EXT_IND, OP_CONNECTION_PARAM_REQ, 0x3B][..], &[OP_REJECT_IND, 0x3B][..]];
@@ -1015,31 +1011,17 @@ fn a_rejection_of_our_procedure_is_taken_while_encryption_starts_or_pauses() {
             assert_eq!(stray.param_request.is_some(), running);
         }
     }
-    // Plain on a link that was encrypted before.
+    // Plain on a link that was encrypted before, during a key refresh.
     let lookup = KeyLookup { ediv: [0; 2], rand: [0; 8] };
-    let refresh = [Phase::AwaitingEntropy(lookup), Phase::AwaitingKey(lookup, true), Phase::Starting];
-    for (phase, procedure) in REFUSES_PLAIN
-        .into_iter()
-        .map(|phase| (phase, Procedure::First))
-        .chain(refresh.into_iter().map(|phase| (phase, Procedure::Refresh)))
-    {
+    for phase in [Phase::AwaitingEntropy(lookup), Phase::AwaitingKey(lookup, true), Phase::Starting] {
         for rejection in param_rejections {
-            let mut plain = connection();
+            let mut plain = encrypted();
             plain.encryption.phase = phase;
-            plain.encryption.procedure = procedure;
+            plain.encryption.procedure = Procedure::Refresh;
             plain.param_request = Some(At(1_000_000));
             plain.handle_control(rejection, false);
-            assert_eq!(plain.abort, Some(ERROR_MIC_FAILURE));
-            assert!(plain.param_request.is_some() && plain.param_status.is_none());
-            // Encrypted, while the refresh waits for the central's start
-            // response, it is taken.
-            let mut sealed = connection();
-            sealed.encryption.phase = Phase::AwaitingStartResponse;
-            sealed.encryption.procedure = Procedure::Refresh;
-            sealed.param_request = Some(At(1_000_000));
-            sealed.handle_control(rejection, true);
-            assert_eq!(sealed.abort, None);
-            assert_eq!((sealed.param_request, sealed.param_status), (None, Some(0x3B)));
+            assert_eq!(plain.abort, None);
+            assert_eq!((plain.param_request, plain.param_status), (None, Some(0x3B)));
         }
     }
 }
@@ -2231,6 +2213,11 @@ fn a_first_start_without_a_key_is_rejected_without_an_encryption_change() {
     assert_eq!(shared.take_event(), None);
 }
 
+/// A key refresh the host has no key for ends the link by the ACL
+/// Termination procedure with PIN or Key Missing (Core, Vol 6, Part B,
+/// 5.1.3.1): the termination goes out plain on the paused link, once, and
+/// the host learns of it by its error code, also once the encryption
+/// procedure's deadline passed.
 #[test]
 fn a_key_refresh_without_a_key_ends_the_link_with_its_termination() {
     let lookup = KeyLookup { ediv: [0x34, 0x12], rand: [3; 8] };
@@ -2245,11 +2232,16 @@ fn a_key_refresh_without_a_key_ends_the_link_with_its_termination() {
         link.drive_host(At(10), &shared, &prefetch);
         assert_eq!(shared.take_event(), Some(Event::LtkRequest { ediv: 0x1234, rand: [3; 8] }));
         assert_eq!(Link::new(&shared).ltk_reply(Epoch::for_test(1), None), Ok(()));
+        // The central's LL_ENC_REQ started the procedure's 40 s, which
+        // would run out before the termination's deadline after a slow
+        // host.
+        link.procedure_deadline = Some(At(25));
         link.drive_host(At(20), &shared, &prefetch);
         // The ACL Termination procedure, not a silent end: the link stays
-        // paused, and the termination goes out plain, as the central reads
-        // it, once.
+        // paused, the termination goes out plain, as the central reads it,
+        // once, and the procedure's deadline no longer bounds the link.
         assert_eq!(link.abort, None);
+        assert!(link.procedure_deadline.is_none());
         assert!(link.encryption.phase == Phase::AwaitingKey(lookup, true));
         assert!(link.terminate == Some((ERROR_KEY_MISSING, Termination::Queued)));
         assert!(link.ended(At(30)).is_none());
@@ -2626,6 +2618,7 @@ const fn anchor_request() -> [u8; 24] {
 
 /// Polls the host's read of `hci` once: the code and first parameter octet
 /// of the event it reads, `None` if nothing waits.
+#[cfg(feature = "hci")]
 fn host_event(hci: &Hci<'_>) -> Option<(u8, u8)> {
     use bt_hci::{ControllerToHostPacket, transport::Transport as _};
     use core::{
@@ -2644,7 +2637,9 @@ fn host_event(hci: &Hci<'_>) -> Option<(u8, u8)> {
 /// A transport whose host unmasked the LE meta event with LE Connection
 /// Complete, and with `requests` LE Remote Connection Parameter Request,
 /// and knows of a link of the tests' parameters.
+#[cfg(feature = "hci")]
 fn host_with_link(shared: &Shared, requests: bool) -> Hci<'_> {
+    use crate::pdu::Peer;
     use bt_hci::{
         cmd::{controller_baseband::SetEventMask, le::LeSetEventMask},
         param::{EventMask, LeEventMask},
@@ -2716,6 +2711,7 @@ fn a_request_that_changes_a_parameter_goes_to_a_host_that_decides() {
     }
 }
 
+#[cfg(feature = "hci")]
 #[test]
 fn a_masked_host_has_only_changed_parameters_rejected() {
     for unmasked in [false, true] {
@@ -2883,14 +2879,14 @@ fn the_pdus_before_a_move_to_le_coded_fit_its_time() {
     // A central that receives on LE 1M and LE 2M alone cannot move us to LE
     // Coded.
     link.handle_control(&[OP_PHY_REQ, 7, 3], true);
-    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.phys_ahead, 0);
     assert_eq!(link.tx_payload_max(), 251);
     link.handle_control(&[OP_PHY_UPDATE_IND, 0, 0, 10, 0], true);
     send_queue(&mut link, &shared);
     // A central that receives LE Coded may: from our answer on, the host's
     // data goes out in fragments of 27 octets.
     link.handle_control(&[OP_PHY_REQ, 4, 4], true);
-    assert!(link.phy_ahead == Some(Phy::CodedS8));
+    assert_eq!(link.phys_ahead, Phy::CodedS8.bit());
     assert_eq!(link.tx_payload_max(), 27);
     assert_eq!(send_queue(&mut link, &shared).first().map(|&(opcode, _)| opcode), Some(OP_PHY_RSP));
     let data = [0x5A; 100];
@@ -2902,16 +2898,17 @@ fn the_pdus_before_a_move_to_le_coded_fit_its_time() {
     // the instant, and after it the effective time of LE Coded bounds the
     // PDUs.
     link.handle_control(&[OP_PHY_UPDATE_IND, 0, 4, 10, 0], true);
-    assert!(link.phy_ahead == Some(Phy::CodedS8));
+    assert_eq!(link.phys_ahead, Phy::CodedS8.bit());
     assert_eq!(link.tx_payload_max(), 27);
     link.counter = 10;
     link.apply_instants(&shared);
-    assert!(link.tx_phy == Phy::CodedS8 && link.phy_ahead.is_none());
+    assert!(link.tx_phy == Phy::CodedS8 && link.phys_ahead == 0);
     assert_eq!(link.tx_payload_max(), 27);
     // Back on LE 1M, our own request that names LE Coded restricts the
     // PDUs until the central rejects it.
     link.handle_control(&[OP_PHY_UPDATE_IND, 0, 1, 20, 0], true);
-    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.phys_ahead, Phy::M1.bit());
+    assert_eq!(link.tx_payload_max(), 27);
     link.counter = 20;
     link.apply_instants(&shared);
     assert_eq!(link.tx_payload_max(), 251);
@@ -2924,7 +2921,58 @@ fn the_pdus_before_a_move_to_le_coded_fit_its_time() {
     assert_eq!(link.queue.front().copied().map(|queued| queued.data[..3] == [OP_PHY_REQ, 5, 5]), Some(true));
     assert_eq!(link.tx_payload_max(), 27);
     link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, ERROR_UNSUPPORTED_VALUE], true);
-    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.phys_ahead, 0);
+    assert_eq!(link.tx_payload_max(), 251);
+}
+
+/// With S=2, LE Coded's least effective time, 2704 us, takes 136 octets
+/// with a MIC, more than LE 1M takes in an effective time below about 1200
+/// us: a central that receives 1064 us takes 119 there. A procedure that
+/// offers both from LE 2M holds the PDUs to LE 1M's time as well, and one
+/// that offers LE 1M or LE 2M while this side sends with S=2 holds them to
+/// theirs: one still unacknowledged at the instant goes out again on the
+/// PHY the update names (Core, Vol 6, Part B, 4.5.10).
+#[test]
+#[cfg(all(feature = "data-length", feature = "coded-phy"))]
+fn the_pdus_before_a_move_from_or_to_le_coded_with_s2_fit_every_phy_ahead() {
+    let shared = Shared::with_all_events();
+    shared.set_connected(true);
+    let mut link = encrypted();
+    link.set_coding(Coding::S2);
+    link.phy = Phy::M2;
+    link.tx_phy = Phy::M2;
+    link.length.local_tx = LENGTH_MAX;
+    link.length.announced_tx = LENGTH_MAX;
+    link.length.take_peer(&[251, 0, 0x28, 0x04, 251, 0, 0x28, 0x04]);
+    link.preferred_phys = [7, 7];
+    let on_1m = 1064_usize.strict_div(8) - 10 - 4;
+    assert_eq!(on_1m, 119);
+    assert_eq!(payload_within(Phy::CodedS2, CODED_TIME_MIN, 251, true), 136);
+    assert_eq!(link.tx_payload_max(), 251);
+    // From LE 2M, a central that receives LE 1M and LE Coded may move us to
+    // either.
+    link.handle_control(&[OP_PHY_REQ, 5, 5], true);
+    assert_eq!(link.phys_ahead, Phy::M1.bit() | Phy::CodedS2.bit());
+    assert_eq!(link.tx_payload_max(), on_1m);
+    link.handle_control(&[OP_PHY_UPDATE_IND, 0, 4, 10, 0], true);
+    assert_eq!(link.phys_ahead, Phy::CodedS2.bit());
+    assert_eq!(link.tx_payload_max(), 136);
+    link.counter = 10;
+    link.apply_instants(&shared);
+    assert!(link.tx_phy == Phy::CodedS2 && link.phys_ahead == 0);
+    assert_eq!(link.tx_payload_max(), 136);
+    // From LE Coded with S=2, LE 1M and LE 2M are ahead.
+    send_queue(&mut link, &shared);
+    link.handle_control(&[OP_PHY_REQ, 3, 3], true);
+    assert_eq!(link.phys_ahead, Phy::M1.bit() | Phy::M2.bit());
+    assert_eq!(link.tx_payload_max(), on_1m);
+    link.handle_control(&[OP_PHY_UPDATE_IND, 0, 2, 20, 0], true);
+    // LE 2M takes 251 octets in 1064 us.
+    assert_eq!(link.phys_ahead, Phy::M2.bit());
+    assert_eq!(link.tx_payload_max(), 136);
+    link.counter = 20;
+    link.apply_instants(&shared);
+    assert!(link.tx_phy == Phy::M2 && link.phys_ahead == 0);
     assert_eq!(link.tx_payload_max(), 251);
 }
 
@@ -2955,25 +3003,25 @@ fn the_pdus_before_a_move_from_le_2m_to_le_1m_fit_its_time() {
     assert_eq!(link.tx_payload_max(), on_2m);
     // A central that receives on LE 2M alone cannot move us to LE 1M.
     link.handle_control(&[OP_PHY_REQ, 3, 2], true);
-    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.phys_ahead, 0);
     link.handle_control(&[OP_PHY_UPDATE_IND, 0, 0, 10, 0], true);
     send_queue(&mut link, &shared);
     // One that receives on LE 1M may: from our answer on, the PDUs fit LE
     // 1M until the instant, and after it.
     link.handle_control(&[OP_PHY_REQ, 1, 1], true);
-    assert!(link.phy_ahead == Some(Phy::M1));
+    assert_eq!(link.phys_ahead, Phy::M1.bit());
     assert_eq!(link.tx_payload_max(), on_1m);
     link.handle_control(&[OP_PHY_UPDATE_IND, 1, 1, 10, 0], true);
-    assert!(link.phy_ahead == Some(Phy::M1));
+    assert_eq!(link.phys_ahead, Phy::M1.bit());
     assert_eq!(link.tx_payload_max(), on_1m);
     link.counter = 10;
     link.apply_instants(&shared);
-    assert!(link.tx_phy == Phy::M1 && link.phy_ahead.is_none());
+    assert!(link.tx_phy == Phy::M1 && link.phys_ahead == 0);
     assert_eq!(link.tx_payload_max(), on_1m);
     // A move to LE 2M is a move to a faster PHY: nothing is held.
     send_queue(&mut link, &shared);
     link.handle_control(&[OP_PHY_REQ, 2, 2], true);
-    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.phys_ahead, 0);
     link.handle_control(&[OP_PHY_UPDATE_IND, 2, 2, 20, 0], true);
     link.counter = 20;
     link.apply_instants(&shared);
@@ -2981,9 +3029,9 @@ fn the_pdus_before_a_move_from_le_2m_to_le_1m_fit_its_time() {
     // An update that keeps us on LE 2M ends the hold at once.
     send_queue(&mut link, &shared);
     link.handle_control(&[OP_PHY_REQ, 3, 3], true);
-    assert!(link.phy_ahead == Some(Phy::M1));
+    assert_eq!(link.phys_ahead, Phy::M1.bit());
     link.handle_control(&[OP_PHY_UPDATE_IND, 1, 2, 30, 0], true);
-    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.phys_ahead, 0);
     assert_eq!(link.tx_payload_max(), on_2m);
     link.counter = 30;
     link.apply_instants(&shared);
@@ -2995,10 +3043,10 @@ fn the_pdus_before_a_move_from_le_2m_to_le_1m_fit_its_time() {
     link.preferred_phys = [1, 1];
     link.start_procedures(At(0), &shared);
     assert_eq!(link.queue.front().copied().map(|queued| queued.data[..3] == [OP_PHY_REQ, 1, 1]), Some(true));
-    assert!(link.phy_ahead == Some(Phy::M1));
+    assert_eq!(link.phys_ahead, Phy::M1.bit());
     assert_eq!(link.tx_payload_max(), on_1m);
     link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, ERROR_UNSUPPORTED_VALUE], true);
-    assert!(link.phy_ahead.is_none());
+    assert_eq!(link.phys_ahead, 0);
     assert_eq!(link.tx_payload_max(), on_2m);
 }
 
@@ -3547,6 +3595,70 @@ fn encrypted_data_is_marked_before_the_host_learns_of_the_encryption() {
     assert!(!queued_encryption(&full));
 }
 
+/// Polls `future` once: its output, `None` if it blocks.
+fn poll_once<F>(future: Pin<&mut F>) -> Option<F::Output>
+where
+    F: Future,
+{
+    use core::task::{Context, Poll, Waker};
+    match future.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+/// Every outcome the connection held back for want of room in the event
+/// queue reaches the host before the link's end: retained notifications, an
+/// encryption change, owed parameter updates and the outcome of the host's
+/// own parameter request, in this order.
+#[test]
+fn held_outcomes_reach_the_host_before_the_end_of_the_link() {
+    use core::pin::pin;
+
+    let lengths = Event::DataLength([27, 328, 27, 328]);
+    let encrypted = Event::Encryption { on: true, refresh: false, status: 0 };
+    let empty = Shared::new();
+    let mut link = connection();
+    link.encryption_change = Some((0, true, false));
+    link.notifications[0] = Some(lengths);
+    assert_eq!(poll_once(pin!(link.flush_after_disconnect(&empty))), Some(true));
+    assert!(link.encryption_change.is_none());
+    assert_eq!(empty.take_event(), Some(lengths));
+    assert_eq!(empty.take_event(), Some(encrypted));
+    assert_eq!(empty.take_event(), None);
+
+    // So does the outcome of the host's own parameter request that waited
+    // for room, after the parameter updates owed to it.
+    let mut asked = connection();
+    asked.param_status = Some(ERROR_UNSUPPORTED_FEATURE);
+    asked.updates_owed = (1, STATUS_SUCCESS, asked.current_params());
+    assert_eq!(poll_once(pin!(asked.flush_after_disconnect(&empty))), Some(true));
+    assert!(asked.param_status.is_none());
+    let params = asked.current_params();
+    assert_eq!(empty.take_event(), Some(Event::ParamsUpdated { params, status: STATUS_SUCCESS }));
+    assert_eq!(empty.take_event(), Some(Event::ParamsUpdated { params, status: ERROR_UNSUPPORTED_FEATURE }));
+    assert_eq!(empty.take_event(), None);
+
+    // With the queue full the flush waits for room, and the change still
+    // comes before the flush ends, after the retained notification.
+    let full = Shared::new();
+    fill(&full);
+    let mut refreshed = connection();
+    refreshed.encryption_change = Some((0, true, true));
+    refreshed.notifications[0] = Some(lengths);
+    let mut flush = pin!(refreshed.flush_after_disconnect(&full));
+    assert_eq!(poll_once(flush.as_mut()), None);
+    assert_eq!(full.take_event(), Some(Event::PayloadTimeout));
+    assert_eq!(poll_once(flush.as_mut()), None);
+    assert_eq!(full.take_event(), Some(Event::PayloadTimeout));
+    assert_eq!(poll_once(flush.as_mut()), Some(true));
+    let rest: Vec<Event> = from_fn(|| full.take_event()).collect();
+    assert_eq!(
+        rest.get(rest.len().saturating_sub(2)..),
+        Some(&[lengths, Event::Encryption { on: true, refresh: true, status: 0 }][..])
+    );
+}
+
 /// Whether the host's queue holds an encryption event.
 fn queued_encryption(shared: &Shared) -> bool {
     from_fn(|| shared.take_event())
@@ -3908,6 +4020,53 @@ fn a_link_that_hears_nothing_in_six_transmit_windows_fails_to_establish() {
     );
 }
 
+/// An event skipped because the crystal ran too late for its radio start
+/// moves the transmit window still expected with the counter: the window of
+/// the next event lies one interval later, on that event's channel, and a
+/// skipped window counts among the six before the link fails to establish.
+/// A window left behind would be listened at on the next event's channel,
+/// one interval early, for every event after.
+#[test]
+fn a_skipped_event_moves_the_transmit_window_with_the_counter() {
+    let mut link = connection();
+    let deadline = assert_some!(link.establishment_deadline);
+    let start = match link.expect {
+        Expect::Window { start, size: _ } => start,
+        Expect::Anchor => At(0),
+    };
+    assert_ne!(start, At(0), "a new link expects its transmit window");
+    // The loop top leaves a window whose start passed to the miss path, and
+    // a late crystal skips it only once its start passed.
+    let enable = link.window().enable;
+    assert!(!link.skip_passed(enable, enable.after(Micros(1)), false));
+    assert!(!link.skip_passed(enable, At(enable.0.wrapping_sub(1)), true));
+    assert_eq!((link.counter, link.stats.skipped), (0, 0));
+    assert!(link.skip_passed(enable, enable, true));
+    assert_eq!((link.counter, link.stats.skipped), (1, 1));
+    assert!(matches!(link.expect, Expect::Window { start: next, size: _ } if next == start.after(link.interval)));
+    // Skipped or missed, events 0 to 5 are the six windows.
+    for event in 1_u16..6_u16 {
+        assert_eq!(link.abort, None, "event {event}");
+        if event & 1 == 0 {
+            link.skip_event();
+        } else {
+            let window = link.window();
+            let channel = link.hopping.channel(&link.map, link.counter);
+            link.note_miss(channel, window);
+            link.counter = link.counter.wrapping_add(1);
+        }
+    }
+    assert_eq!(link.abort, Some(ERROR_FAILED_TO_ESTABLISH));
+    assert!(matches!(link.expect, Expect::Window { start: next, size: _ } if next == deadline));
+    // Once the anchor is known, a skip moves only the counter.
+    let mut anchored = latent(false);
+    let expect = anchored.window_at(anchored.counter.wrapping_add(1));
+    let passed = anchored.window().enable;
+    assert!(anchored.skip_passed(passed, passed, false));
+    assert!(matches!(anchored.expect, Expect::Anchor));
+    assert_eq!(anchored.window().enable, expect.enable);
+}
+
 #[test]
 fn an_event_of_the_central_s_packet_cleared_by_the_rearming_is_told_by_its_capture() {
     let ours = At(10_000);
@@ -4153,30 +4312,22 @@ fn an_unknown_response_ends_our_procedure_alike_with_and_without_an_encryption_p
 }
 
 /// Delivers the central's `LL_UNKNOWN_RSP` naming our `opcode` as the
-/// current phase receives it, and checks that it ended the link with MIC
-/// Failure and left our procedure waiting.
-fn assert_unknown_refused(link: &mut Connection, opcode: u8, shared: &Shared) {
+/// current phase receives it, and checks that it ended our procedure, the
+/// data length or the PHY request, and left the link and the encryption
+/// procedure as they were.
+fn assert_unknown_taken(link: &mut Connection, opcode: u8, shared: &Shared) {
     let (phase, queued) = (link.encryption.phase, link.queue.len());
     assert!(deliver_control(link, &[OP_UNKNOWN_RSP, opcode], shared));
-    assert_eq!(link.abort, Some(ERROR_MIC_FAILURE));
+    assert_eq!(link.abort, None);
     assert!(link.encryption.phase == phase);
-    assert!(link.refuses_ours(OP_UNKNOWN_RSP, &[opcode]));
-    assert!(!link.length.unsupported && link.phy_status.is_none() && link.feature_error.is_none());
-    assert!(link.param_status.is_none() && link.queue.len() == queued);
+    assert!(!link.refuses_ours(OP_UNKNOWN_RSP, &[opcode]));
+    assert_eq!(link.length.unsupported, opcode == OP_LENGTH_REQ);
+    assert_eq!(link.phy_status.is_some(), opcode == OP_PHY_REQ);
+    assert_eq!(link.queue.len(), queued);
 }
 
 #[test]
 fn an_unknown_response_that_ends_nothing_of_ours_ends_the_link_while_encryption_runs() {
-    // Before our encryption response, and while encryption pauses, also one
-    // that names a procedure of ours.
-    for phase in REFUSES_PLAIN {
-        for opcode in OURS {
-            let mut link = connection();
-            link.encryption.phase = phase;
-            start_ours(&mut link, opcode);
-            assert_unknown_refused(&mut link, opcode, &Shared::new());
-        }
-    }
     for phase in TAKES_REFUSAL {
         // A procedure of ours that does not run, our version indication
         // once its exchange is over, a PDU of the encryption procedure, a
@@ -4206,7 +4357,7 @@ fn an_unknown_response_that_ends_nothing_of_ours_ends_the_link_while_encryption_
 }
 
 #[test]
-fn during_a_key_refresh_only_an_encrypted_unknown_response_ends_our_procedure() {
+fn during_a_key_refresh_a_plain_unknown_response_ends_our_procedure_as_an_encrypted_one() {
     use core::{
         future::Future as _,
         pin::pin,
@@ -4217,7 +4368,8 @@ fn during_a_key_refresh_only_an_encrypted_unknown_response_ends_our_procedure() 
     // Our request went out under encryption. The central's unknown response
     // comes plain once our pause response went out, while paused, while the
     // host looks up the key, or while our start request waits; or encrypted
-    // under the new key once our start request went out.
+    // under the new key once our start request went out. Either way it ends
+    // our procedure, and the refresh goes on.
     for opcode in [OP_LENGTH_REQ, OP_PHY_REQ] {
         for step in 0_i32..5_i32 {
             let shared = Shared::new();
@@ -4233,14 +4385,12 @@ fn during_a_key_refresh_only_an_encrypted_unknown_response_ends_our_procedure() 
             link.exchanged(At(1000));
             assert!(link.encryption.phase == Phase::AwaitingPauseResponse);
             if step == 0_i32 {
-                assert_unknown_refused(&mut link, opcode, &shared);
-                continue;
+                assert_unknown_taken(&mut link, opcode, &shared);
             }
             assert!(deliver_control(&mut link, &[OP_PAUSE_ENC_RSP], &shared));
             assert!(link.encryption.phase == Phase::Paused);
             if step == 1_i32 {
-                assert_unknown_refused(&mut link, opcode, &shared);
-                continue;
+                assert_unknown_taken(&mut link, opcode, &shared);
             }
             // And starts it again with a new key.
             assert!(deliver_control(&mut link, &request, &shared));
@@ -4250,25 +4400,22 @@ fn during_a_key_refresh_only_an_encrypted_unknown_response_ends_our_procedure() 
             assert!(matches!(link.encryption.phase, Phase::AwaitingKey(_, true)));
             assert_eq!(send_queue(&mut link, &shared), vec![(OP_ENC_RSP, false)]);
             if step == 2_i32 {
-                assert_unknown_refused(&mut link, opcode, &shared);
-                continue;
+                assert_unknown_taken(&mut link, opcode, &shared);
             }
             // The host's key, as `drive_encryption` takes it.
             link.encryption.phase = Phase::Starting;
             link.enqueue(Llid::Control, &[OP_START_ENC_REQ]);
             if step == 3_i32 {
-                assert_unknown_refused(&mut link, opcode, &shared);
-                continue;
+                assert_unknown_taken(&mut link, opcode, &shared);
             }
             assert_eq!(send_queue(&mut link, &shared), vec![(OP_START_ENC_REQ, false)]);
             link.exchanged(At(2000));
             assert!(link.encryption.phase == Phase::AwaitingStartResponse);
-            // Encrypted, it ends our procedure, and the refresh goes on.
-            assert!(deliver_control(&mut link, &[OP_UNKNOWN_RSP, opcode], &shared));
-            assert_eq!(link.abort, None);
+            if step == 4_i32 {
+                assert_unknown_taken(&mut link, opcode, &shared);
+            }
+            // The refresh completes, with our procedure ended.
             assert!(!link.refuses_ours(OP_UNKNOWN_RSP, &[opcode]));
-            assert_eq!(link.length.unsupported, opcode == OP_LENGTH_REQ);
-            assert_eq!(link.phy_status.is_some(), opcode == OP_PHY_REQ);
             assert!(deliver_control(&mut link, &[OP_START_ENC_RSP], &shared));
             assert_eq!(link.abort, None);
             assert!(link.encryption.phase == Phase::Encrypted);
@@ -4294,10 +4441,10 @@ fn a_rejection_of_our_crossed_phy_request_ends_only_ours() {
     link.handle_control(&[OP_PHY_REQ, 7, 7], false);
     assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PHY_RSP));
     link.queue.clear();
-    let ahead = link.phy_ahead;
+    let ahead = link.phys_ahead;
     let payload = link.tx_payload_max();
     #[cfg(feature = "coded-phy")]
-    assert!(ahead.is_some());
+    assert_ne!(ahead, 0);
     // Its rejection of ours ends ours alone: the host learns of it, and the
     // central's procedure keeps its timeout and the PHY ahead, with its hold
     // on the PDUs' length.
@@ -4305,7 +4452,7 @@ fn a_rejection_of_our_crossed_phy_request_ends_only_ours() {
     assert_eq!(link.abort, None);
     assert!(matches!(link.phy_request, Request::Requested(_)));
     assert_eq!(link.phy_status, Some(0x23));
-    assert!(link.phy_ahead == ahead);
+    assert_eq!(link.phys_ahead, ahead);
     assert_eq!(link.tx_payload_max(), payload);
     link.service_queries(At(1), &shared);
     assert!(matches!(shared.take_event(), Some(Event::PhyUpdated { rx: _, status: 0x23, tx: _ })));
@@ -4317,6 +4464,33 @@ fn a_rejection_of_our_crossed_phy_request_ends_only_ours() {
     assert_eq!(link.abort, None);
     link.start_procedures(deadline, &shared);
     assert_eq!(link.abort, Some(ERROR_RESPONSE_TIMEOUT));
+}
+
+/// The link layer's own PHY request, which the host did not ask for, is
+/// ours as much as the host's: the central's rejection of it, crossing the
+/// central's own `LL_PHY_REQ`, is taken also while encryption starts or
+/// pauses, plain or encrypted, as Zephyr's `ull_cp_rx` hands any rejection
+/// to the local procedure. It ends nothing of the central's procedure and
+/// reaches no host; an unknown response naming `LL_PHY_REQ` still refuses
+/// nothing of ours then, and ends the link there as any unexpected PDU.
+#[cfg(feature = "_nrf52")]
+#[test]
+fn a_rejection_of_the_link_layer_s_own_crossed_phy_request_is_taken_while_encryption_runs() {
+    for phase in TAKES_REFUSAL {
+        let mut link = connection();
+        link.encryption.phase = phase;
+        link.phy_request = Request::Requested(At(1_000_000));
+        link.phy_started_by = Side::Central;
+        assert!(link.host_phy.is_none());
+        link.handle_control(&[OP_REJECT_EXT_IND, OP_PHY_REQ, 0x23], phase.rx_on());
+        assert_eq!(link.abort, None);
+        assert!(link.encryption.phase == phase);
+        assert!(link.queue.is_empty());
+        assert!(matches!(link.phy_request, Request::Requested(_)));
+        assert_eq!(link.phy_status, None);
+        link.handle_control(&[OP_UNKNOWN_RSP, OP_PHY_REQ], phase.rx_on());
+        assert_eq!(link.abort, Some(ERROR_MIC_FAILURE));
+    }
 }
 
 /// A central whose features name neither LE 2M nor LE Coded, of those this
@@ -4377,9 +4551,9 @@ fn an_unknown_response_never_ends_the_centrals_phy_procedure() {
     assert_eq!(link.queue.front().copied().map(|queued| queued.data[0]), Some(OP_PHY_RSP));
     link.queue.clear();
     #[cfg(feature = "coded-phy")]
-    let ahead = link.phy_ahead;
+    let ahead = link.phys_ahead;
     #[cfg(feature = "coded-phy")]
-    assert!(ahead.is_some());
+    assert_ne!(ahead, 0);
     // An unknown response naming `LL_PHY_REQ` answers nothing of ours: it
     // is ignored, and the central's procedure goes on.
     assert!(deliver_control(&mut link, &[OP_UNKNOWN_RSP, OP_PHY_REQ], &shared));
@@ -4387,7 +4561,7 @@ fn an_unknown_response_never_ends_the_centrals_phy_procedure() {
     assert!(matches!(link.phy_request, Request::Requested(_)));
     assert!(link.phy_status.is_none());
     #[cfg(feature = "coded-phy")]
-    assert!(link.phy_ahead == ahead);
+    assert_eq!(link.phys_ahead, ahead);
     link.service_queries(At(1), &shared);
     assert_eq!(queued(&shared), 0);
     // The central's update ends it, and the host learns of it once.

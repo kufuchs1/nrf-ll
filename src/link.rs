@@ -2,7 +2,8 @@
 //!
 //! A host talks to the link layer through this module, with Rust types and no
 //! serialised HCI: no command or event is encoded into bytes and parsed
-//! again. [`crate::hci`] builds the HCI controller on top of it.
+//! again. With the feature `hci`, the module `hci` builds the HCI controller
+//! on top of it.
 //!
 //! [`Shared`] is the one static the two sides share: the link layer task
 //! ([`crate::controller::run`]) runs in an interrupt executor and the host in
@@ -30,14 +31,17 @@
 //!   layer receives no data while that event waits for room.
 //! - [`Event::Disconnected`] comes after the last fragment of its link: the
 //!   link layer queues it only once the host has read every fragment it
-//!   acknowledged.
+//!   acknowledged, and it is the last event of its link: every event the
+//!   connection kept back for want of room, an [`Event::Encryption`] and the
+//!   [`Event::ParamsUpdated`] that ends a parameter request of the host's among
+//!   them, comes before it.
 //! - Each [`AclIn`] says whether its PDU was received encrypted, and under
 //!   which key generation ([`AclIn::key`]): 0 for none, 1 for the key of the
 //!   first encryption start, one more for each key refresh. Encrypted data can
 //!   reach the host before its [`Event::Encryption`], so a security check takes
 //!   the level from that generation and from the key the host handed over
-//!   itself, not from the order of the two. [`crate::hci`] puts the two into
-//!   the order of reception with it.
+//!   itself, not from the order of the two. The HCI transport (feature `hci`)
+//!   puts the two into the order of reception with it.
 //!
 //! The event queue holds [`EVENT_QUEUE`] events, as the thread executor may
 //! stall for seconds during a P-256 multiplication in software (about 3 s on
@@ -112,10 +116,10 @@ use crate::{
     pdu::{Llid, ParamCheck, Peer},
     rng,
 };
+#[cfg(feature = "hci")] use core::future::pending;
 #[cfg(feature = "extended-advertising")]
 use core::ops::{AsyncFnMut, ControlFlow};
 use core::{
-    future::pending,
     iter,
     mem,
     sync::atomic::{AtomicBool, AtomicI8, Ordering},
@@ -231,9 +235,13 @@ pub enum Error {
 pub struct Epoch(u32);
 
 impl Epoch {
-    /// The epoch with the generation `value`, for tests.
-    #[cfg(test)]
-    pub(crate) const fn for_test(value: u32) -> Self { Self(value) }
+    /// The epoch with the generation `value`, for the tests of this crate
+    /// and, with the feature `testing`, of a host's.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use = "the epoch is only built"]
+    pub const fn for_test(value: u32) -> Self { Self(value) }
 }
 
 /// Connection parameters in link layer units.
@@ -280,8 +288,12 @@ impl ParamRange {
     const fn fields(self) -> [u16; 4] { [self.interval_min, self.interval_max, self.latency, self.timeout] }
 
     /// Whether the range is within the ranges of the specification: an
-    /// interval of 7.5 ms to 4 s, a latency and a timeout that fit it.
-    pub(crate) const fn is_valid(self) -> bool {
+    /// interval of 7.5 ms to 4 s, a latency and a timeout that fit it. The
+    /// link layer refuses another range with [`Error::Invalid`]; a host
+    /// checks a range with it before it asks the central for it over L2CAP.
+    #[inline]
+    #[must_use = "the check is only computed"]
+    pub const fn is_valid(self) -> bool {
         self.interval_min <= self.interval_max
             && self.interval_min >= 6
             && ParamCheck {
@@ -333,6 +345,27 @@ pub struct Info {
     /// `TxAdd` of the connection request). Pairing uses this address and
     /// [`Self::local`], not the identities.
     pub peer:             Peer,
+}
+
+impl Info {
+    /// A link `epoch` from the central `peer`, resolved to `identity`, to our
+    /// address `local`, which the link layer did not make, with `params`,
+    /// from undirected advertising and with a central accuracy of 0, for the
+    /// tests of this crate and, with the feature `testing`, of a host's:
+    /// another crate cannot build the non-exhaustive struct itself.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use = "the information is only built"]
+    pub const fn for_test(
+        epoch: Epoch,
+        peer: Peer,
+        identity: Option<Peer>,
+        local: Peer,
+        params: ConnectionParams,
+    ) -> Self {
+        Self { central_accuracy: 0, directed: false, epoch, identity, local, local_generated: false, params, peer }
+    }
 }
 
 /// How a link ended, as [`Counters::end`] gives it.
@@ -635,6 +668,21 @@ impl AclIn {
     #[inline]
     #[must_use = "the flag is only read"]
     pub const fn encrypted(&self) -> bool { self.key != 0 }
+
+    /// A fragment of `payload`, which `start`s an L2CAP message or not and
+    /// was received under the key generation `key` ([`Self::key`], 0 for
+    /// none), for the tests of this crate and, with the feature `testing`,
+    /// of a host's. A payload longer than [`ACL_MAX`] is cut there.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use = "the fragment is only built"]
+    pub const fn for_test(start: bool, key: u32, payload: &[u8]) -> Self {
+        let len = payload.len().min(ACL_MAX);
+        let mut data = [0; ACL_MAX];
+        data.get_mut(..len).unwrap_or_default().copy_from_slice(payload.get(..len).unwrap_or_default());
+        Self { data, key, len: len.saturating_cast(), start }
+    }
 
     /// The key generation the PDU was received under: 0 unencrypted, 1
     /// under the key of the link's first encryption start, and one more
@@ -1184,7 +1232,7 @@ impl Shared {
     /// The advertising to run, if the host enabled it and no connection
     /// exists. With extended advertising the link layer task takes it
     /// through [`Self::renewed_advertising`] instead.
-    #[cfg(any(test, not(feature = "extended-advertising")))]
+    #[cfg(any(test, feature = "testing", not(feature = "extended-advertising")))]
     pub(crate) fn advertising(&self) -> Option<AdvSettings> {
         self.state.lock(|state| (!state.connected && state.adv_enabled).then_some(state.adv))
     }
@@ -1793,8 +1841,8 @@ impl Shared {
     /// it counted no room for the central's data when it prepared that event,
     /// and counts it again then, instead of leaving every data PDU of the
     /// central in that event unacknowledged until the host happens to pass
-    /// something else. [`crate::hci`] takes fragments with
-    /// [`Link::try_acl`], so its reads wake the link layer as well.
+    /// something else. The HCI transport (feature `hci`) takes fragments with
+    /// `Link::try_acl`, so its reads wake the link layer as well.
     fn taken_acl_in(&self) {
         self.acl_taken.signal(());
         if self.acl_in.free_capacity() == 1 {
@@ -1877,7 +1925,12 @@ impl<'shared> Link<'shared> {
     /// The peer's privacy mode is network privacy until
     /// [`Self::set_privacy_mode`] changes it. Adding a listed peer again with
     /// the same keys succeeds and changes nothing, its privacy mode included
-    /// (Core, Vol 4, Part E, 7.8.38).
+    /// (Core, Vol 4, Part E, 7.8.38). Advertising from a private address
+    /// that started before a local key was listed sends from our identity;
+    /// it moves to a private address made with `local_irk` here, and with
+    /// the feature `directed-advertising` directed advertising also to a new
+    /// target (Core, Vol 6, Part B, 6.2.2), so that the target does not tie
+    /// the private address to our identity.
     ///
     /// # Errors
     ///
@@ -1888,6 +1941,23 @@ impl<'shared> Link<'shared> {
     /// [`Error::Full`] if the list is full.
     #[inline]
     pub fn add_peer(&self, identity: Peer, peer_irk: [u8; 16], local_irk: [u8; 16]) -> Result<(), Error> {
+        self.add_peer_with(identity, peer_irk, local_irk, Instant::now, made_private_address)
+    }
+
+    /// [`Self::add_peer`], with `now` reading the time and `make` making a
+    /// resolvable private address with a key, each only when needed.
+    fn add_peer_with<Now, Make>(
+        self,
+        identity: Peer,
+        peer_irk: [u8; 16],
+        local_irk: [u8; 16],
+        now: Now,
+        mut make: Make,
+    ) -> Result<(), Error>
+    where
+        Now: FnOnce() -> Instant,
+        Make: FnMut([u8; 16]) -> Peer,
+    {
         self.check_resolving_change()?;
         match self.shared.state.lock(|state| state.adv.resolving.duplicate(identity, peer_irk, local_irk)) {
             Some(true) => return Ok(()),
@@ -1902,11 +1972,43 @@ impl<'shared> Link<'shared> {
                 .shared
                 .state
                 .lock(|state| state.adv_enabled && state.adv.private && state.adv.own == state.adv.address);
-        let own = needs_address.then(|| self.shared.own_address(Some(local_irk)));
+        let own = needs_address.then(|| self.shared.own_address_with(Some(local_irk), now, &mut make));
+        // The new target comes outside the critical section, as in
+        // `Self::advertise`, with the peer's key as the list holds it once
+        // this call added it.
+        #[cfg(feature = "directed-advertising")]
+        let renewed = if own.is_some() {
+            self.shared
+                .state
+                .lock(|state| {
+                    let adv = &state.adv;
+                    adv.kind.is_directed().then_some((adv.private, adv.kind, adv.peer))
+                })
+                .map(|settings| {
+                    let (_, _, peer) = settings;
+                    let target = if peer != identity {
+                        self.shared.directed_target_by(settings, &mut make)
+                    } else if peer_irk == [0; 16] {
+                        peer
+                    } else {
+                        make(peer_irk)
+                    };
+                    (settings, target)
+                })
+        } else {
+            None
+        };
         let added = self.shared.state.lock(|state| {
             // Advertising that started before the key arrived moves to a
-            // private address now.
+            // private address now, together with its target, unless
+            // `Self::advertise` replaced the settings it was made for.
             if let Some(address) = own {
+                #[cfg(feature = "directed-advertising")]
+                if let Some((settings, target)) = renewed
+                    && settings == (state.adv.private, state.adv.kind, state.adv.peer)
+                {
+                    state.adv.set_target(target);
+                }
                 state.adv.set_own(address);
             }
             state.adv.resolving.add_keys(identity, peer_irk, local_irk)
@@ -1933,7 +2035,9 @@ impl<'shared> Link<'shared> {
     /// made here, and renewed while the advertising runs
     /// together with our own private address when the private address
     /// timeout expires, or at that timeout while our address on air is the
-    /// identity (Core, Vol 6, Part B, 6.1).
+    /// identity (Core, Vol 6, Part B, 6.1), or when [`Self::add_peer`]
+    /// brings the local key that moves it from our identity to a private
+    /// address.
     ///
     /// # Errors
     ///
@@ -1951,6 +2055,38 @@ impl<'shared> Link<'shared> {
             own: self.shared.own_address(key),
             #[cfg(feature = "directed-advertising")]
             target: self.shared.directed_target((params.private, params.kind, params.peer)),
+        })
+    }
+
+    /// [`Self::advertise`] with `fill` and `encrypt` in place of the RNG
+    /// and the ECB, for the tests of this crate and, with the feature
+    /// `testing`, of a host's, which have neither: our private address is a
+    /// new one each call, not kept for its lifetime, which needs the clock,
+    /// and is drawn before the target of directed advertising.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::advertise`].
+    #[cfg(all(any(test, feature = "testing"), feature = "directed-advertising"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn advertise_drawn<Fill, Encrypt>(
+        self,
+        params: &AdvParams,
+        (adv, scan): (&[u8], &[u8]),
+        mut fill: Fill,
+        encrypt: Encrypt,
+    ) -> Result<(), Error>
+    where
+        Fill: FnMut(&mut [u8]),
+        Encrypt: Fn([u8; 16], [u8; 16]) -> [u8; 16] + Copy,
+    {
+        let identity = self.shared.state.lock(|state| state.adv.address);
+        self.advertise_with(params, adv, scan, |key| OnAir {
+            #[cfg(feature = "extended-advertising")]
+            limits: None,
+            own: key.map_or(identity, |private_key| new_private_address(private_key, &mut fill, encrypt)),
+            target: self.shared.directed_target_with((params.private, params.kind, params.peer), &mut fill, encrypt),
         })
     }
 
@@ -2151,6 +2287,7 @@ impl<'shared> Link<'shared> {
     /// transport reads its start, and the host is still owed both its
     /// connection complete and its disconnection complete events (Core,
     /// Vol 4, Part E, 7.7.65.1 and 7.7.65.10).
+    #[cfg(feature = "hci")]
     pub(crate) fn info_of(self, epoch: Epoch) -> Option<Info> {
         self.shared.state.lock(|state| state.started.filter(|info| info.epoch == epoch))
     }
@@ -2241,8 +2378,9 @@ impl<'shared> Link<'shared> {
 
     /// Waits until an event waits if `events`, a received fragment waits if
     /// `acl`, or the link layer took a fragment for the air, the central
-    /// acknowledged some or the link ended: what [`crate::hci`] reports
+    /// acknowledged some or the link ended: what the HCI transport reports
     /// next may have changed.
+    #[cfg(feature = "hci")]
     pub(crate) async fn output_changed(self, acl: bool, events: bool) {
         let fragment = async {
             if acl {
@@ -2703,10 +2841,12 @@ impl<'shared> Link<'shared> {
     }
 
     /// The data length new links start with: payload octets and time.
+    #[cfg(feature = "hci")]
     pub(crate) fn suggested_length(self) -> [u16; 2] { self.shared.state.lock(|state| state.suggested_length) }
 
     /// Takes the next received fragment, if one waits, as [`Self::try_next`]
     /// does for fragments: the link layer then counts it as read.
+    #[cfg(feature = "hci")]
     pub(crate) fn try_acl(self) -> Option<AclIn> {
         let received = self.shared.acl_in.try_receive().ok()?;
         self.shared.taken_acl_in();

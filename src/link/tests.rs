@@ -105,6 +105,21 @@ fn the_transmit_power_ceiling_is_a_level_and_outlives_a_reset() {
     assert_eq!(shared.max_power(), 8);
 }
 
+/// The ranges of the specification, which a host checks a range against
+/// before it asks the central for it over L2CAP: an interval of 7.5 ms to
+/// 4 s, the shortest first, and a supervision timeout longer than twice the
+/// longest interval with the latency.
+#[test]
+fn a_parameter_range_is_valid_within_the_ranges_of_the_specification() {
+    assert!(ParamRange::new(6, 12, 0, 100).is_valid());
+    assert!(ParamRange::new(3200, 3200, 0, 3200).is_valid());
+    assert!(!ParamRange::new(12, 6, 0, 100).is_valid());
+    assert!(!ParamRange::new(5, 12, 0, 100).is_valid());
+    assert!(!ParamRange::new(3200, 3201, 0, 3200).is_valid());
+    assert!(ParamRange::new(40, 40, 318, 3200).is_valid());
+    assert!(!ParamRange::new(40, 40, 319, 3200).is_valid());
+}
+
 #[test]
 fn a_second_connection_update_waits_for_the_first_to_complete() {
     let shared = Shared::new();
@@ -162,6 +177,24 @@ fn privacy_enable_mode_and_list_changes_are_enforced() {
         assert_eq!(link.add_peer(Peer::new([slot; 6], true), [0; 16], [0; 16]), Ok(()));
     }
     assert_eq!(link.add_peer(Peer::new([0xEE; 6], true), [0; 16], [0; 16]), Err(Error::Full));
+}
+
+/// The constructors a host's tests build the link layer's values with
+/// (feature `testing`) give what the link layer would hand over.
+#[test]
+fn the_test_constructors_build_what_the_link_layer_hands_over() {
+    let fragment = AclIn::for_test(true, 2, &[1, 2, 3]);
+    assert!(fragment.start() && fragment.encrypted() && fragment.key() == 2);
+    assert_eq!(fragment.payload(), &[1, 2, 3]);
+    let plain = AclIn::for_test(false, 0, &[0x5A; ACL_MAX + 1]);
+    assert!(!plain.start() && !plain.encrypted());
+    assert_eq!(plain.payload(), &[0x5A; ACL_MAX]);
+    let (peer, identity, local) = (Peer::new([1; 6], true), Peer::new([2; 6], false), Peer::new([3; 6], true));
+    let params = ConnectionParams::new(24, 0, 72);
+    let info = Info::for_test(Epoch::for_test(7), peer, Some(identity), local, params);
+    assert!(info.epoch == Epoch::for_test(7) && info.peer == peer && info.local == local);
+    assert!(info.identity == Some(identity) && info.params == params);
+    assert!(!info.directed && !info.local_generated && info.central_accuracy == 0);
 }
 
 #[test]
@@ -943,8 +976,9 @@ fn directed_advertising_from_a_private_address_targets_a_new_address_of_the_peer
 
 /// With eight peers listed beside the local entry, directed advertising to
 /// each targets an address of that peer's key, and of no other peer's, and
-/// takes that peer's local key for our own address.
-#[cfg(feature = "directed-advertising")]
+/// takes that peer's local key for our own address. Eight fit with the
+/// feature `hci`.
+#[cfg(all(feature = "directed-advertising", feature = "hci"))]
 #[test]
 fn directed_advertising_to_each_of_eight_peers_targets_an_address_of_its_key() {
     use crate::crypto::resolves_with;
@@ -1262,4 +1296,78 @@ fn new_data_does_not_start_ended_advertising_and_a_stale_end_is_dropped() {
         }
         assert!(link.try_next(&mut acl).is_none(), "an end of advertising stopped or started again");
     }
+}
+
+/// Directed advertising from a private address that started before a local
+/// key was listed sends from our identity. A local key that `Link::add_peer`
+/// brings moves it to a private address, and to a new target in the same
+/// step: the target made while we sent from our identity would otherwise
+/// tie our first private address to it. The target is made with the peer's
+/// key as the list holds it once the call added it.
+#[cfg(feature = "directed-advertising")]
+#[test]
+fn a_local_key_added_while_directed_advertising_runs_renews_the_target_with_our_address() {
+    use crate::crypto::resolves_with;
+    use core::cell::Cell;
+
+    let shared = Shared::new();
+    let link = Link::new(&shared);
+    let local_irk = [0x5A; 16];
+    let new_irk = [0x6B; 16];
+    let central = Peer::new([1, 2, 3, 4, 5, 6], false);
+    let other = Peer::new([7; 6], false);
+    assert_eq!(link.set_identity([1, 2, 3, 4, 5, 0xC6]), Ok(()));
+    assert_eq!(link.add_peer(central, SAMPLE_IRK, [0; 16]), Ok(()));
+    let params = AdvParams::new(DIRECTED).interval(0x0030).peer(central);
+    assert_eq!(link.advertise(&params, &[], &[]), Ok(()));
+    let first_target = Peer::new([2; 6], true);
+    let identity = shared.state.lock(|state| {
+        state.adv.private = true;
+        state.adv.resolution_enabled = false;
+        state.adv.set_target(first_target);
+        state.adv.own
+    });
+    assert_eq!(identity, shared.state.lock(|state| state.adv.address));
+    let draws = Cell::new(0_u8);
+    let make = |key| {
+        draws.set(draws.get().strict_add(1));
+        new_private_address(key, |bytes: &mut [u8]| bytes.fill(draws.get()), software)
+    };
+    let addresses = || shared.state.lock(|state| (state.adv.own, state.adv.target));
+    // Back on our identity, with the list cleared and the first target.
+    let restart = || {
+        assert_eq!(link.clear_peers(), Ok(()));
+        shared.state.lock(|state| {
+            let address = state.adv.address;
+            state.adv.set_own(address);
+            state.adv.set_target(first_target);
+        });
+    };
+    // Another peer's entry brings the local key: our address and the target,
+    // of the central's key in the list, move on together.
+    assert_eq!(link.add_peer_with(other, [0; 16], local_irk, || Instant::from_secs(1), make), Ok(()));
+    let (own, target) = addresses();
+    assert!(own != identity && resolves_with(local_irk, own.address, software));
+    assert!(target != first_target && target.random && resolves_with(SAMPLE_IRK, target.address, software));
+    assert_eq!(draws.get(), 2);
+    // The central's own entry brings the local key: the target is made with
+    // the central's key it brings too.
+    restart();
+    assert_eq!(link.add_peer_with(central, new_irk, local_irk, || Instant::from_secs(2), make), Ok(()));
+    let (_, renewed) = addresses();
+    assert!(renewed != target && resolves_with(new_irk, renewed.address, software));
+    // Without a key of the central's, the target is its identity.
+    restart();
+    assert_eq!(link.add_peer_with(central, [0; 16], local_irk, || Instant::from_secs(3), make), Ok(()));
+    assert_eq!(addresses().1, central);
+    // Undirected advertising keeps its target, and an address that is
+    // private already makes nothing.
+    restart();
+    shared.state.lock(|state| state.adv.kind = Kind::ConnectableUndirected);
+    let before = draws.get();
+    assert_eq!(link.add_peer_with(other, [0; 16], local_irk, || Instant::from_secs(4), make), Ok(()));
+    assert_eq!(addresses().1, first_target);
+    assert_eq!(draws.get(), before.strict_add(1));
+    assert_eq!(link.add_peer_with(central, [0; 16], local_irk, || Instant::from_secs(5), make), Ok(()));
+    assert_eq!(draws.get(), before.strict_add(1));
 }

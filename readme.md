@@ -5,8 +5,10 @@ radio directly, without a SoftDevice or MPSL, and acts as a peripheral with one 
 ways:
 
 - through **HCI**, in process: [`hci::Hci`](src/hci.rs) implements `bt-hci`'s `Transport`, so `bt-hci`'s
-  `ExternalController` and [TrouBLE](https://github.com/embassy-rs/trouble) run on top of it unchanged;
-- through the **typed link API** of [`link`](src/link.rs), with Rust types instead of encoded commands and events.
+  `ExternalController` and [TrouBLE](https://github.com/embassy-rs/trouble) run on top of it unchanged (feature
+  `hci`, on by default);
+- through the **typed link API** of [`link`](src/link.rs), with Rust types instead of encoded commands and events;
+  a host that uses it alone builds without `hci`, and so without `bt-hci` and `embedded-io`.
 
 The link layer started as the controller half of [nrf-ble](https://github.com/kufuchs1/nrf-ble), which pairs it with a
 small host of its own. This crate keeps the link layer, drops that host and adds the HCI side, so any HCI host can
@@ -55,7 +57,8 @@ bt-hci = { git = "https://github.com/embassy-rs/bt-hci", branch = "main" }
 # ... and the rest of this crate's [patch.crates-io] section
 ```
 
-On the nRF52833 add `default-features = false, features = ["nrf52833", ...]`, on the nRF51 `["nrf51", ...]`.
+On the nRF52833 add `default-features = false, features = ["nrf52833", "hci", ...]`, on the nRF51 `["nrf51", "hci",
+...]` (`embassy-crypto` turns `hci` on as well).
 
 TrouBLE's `main` depends on `bt-hci` 0.11 from crates.io; the patch points it at `bt-hci`'s `main`, which this crate
 uses. `embassy-crypto` may exist only once in a binary (its manifest sets `links`), so its revision has to be the one
@@ -247,15 +250,17 @@ The link layer's security does not depend on the host, and the transport keeps i
   length, connection parameters, ping): an `LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND` or `LL_REJECT_IND` the central sends
   for a request of ours that crossed its own. The specification names only the unknown response, after our
   `LL_ENC_RSP` (5.1.3.1); the rejections are taken as Zephyr's `ull_cp_rx` takes any of them in every phase
-  (`pdu_is_any_reject`), and as nrf-ble does. It ends that procedure as at any other time, nothing answers it, and
-  the encryption procedure goes on; one that names nothing of ours that runs still ends the link. On a link that was
-  encrypted before, while encryption pauses and during a key refresh, it counts only when it arrives encrypted, so an
-  unauthenticated packet cannot switch off LE 2M, the data length or the parameter request for the rest of the link;
-  Zephyr takes it plain as well. A host without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing,
-  0x06), and the link goes on unencrypted with no Encryption Change for the host, which gave the answer itself (as
-  Zephyr; Core, Vol 6, Part D, 6.7); after a pause the link layer ends the link with `LL_TERMINATE_IND` and 0x06
-  instead (5.1.3.1), which the host learns from Disconnection Complete with that reason. The key request reaches the
-  host only after the link's connection complete event, also when a full event queue held that event back.
+  (`pdu_is_any_reject`). It ends that procedure as at any other time, nothing answers it, and the encryption procedure
+  goes on; one that names nothing of ours that runs still ends the link. It is taken plain as well, while encryption
+  pauses and during a key refresh, as in Zephyr: a central that answers our request after its `LL_PAUSE_ENC_RSP`
+  answers it plain, and the pause, `LL_ENC_REQ` and `LL_TERMINATE_IND` there are no more authenticated. A host
+  without a key rejects the first start (`LL_REJECT_IND`, PIN or Key Missing, 0x06), and the link goes on unencrypted
+  with no Encryption Change for the host, which gave the answer itself (as Zephyr; Core, Vol 6, Part D, 6.7); after a
+  pause the link layer ends the link with `LL_TERMINATE_IND` and 0x06 instead (5.1.3.1), which the host learns from
+  Disconnection Complete with that reason once the central acknowledges it or keeps the link alive until the
+  termination's deadline, a supervision timeout after it was queued; the encryption procedure's own timeout no longer
+  runs then. The key request reaches the host only after the link's connection complete event, also when a full event
+  queue held that event back.
 - **Keys.** The long term key of LE Long Term Key Request Reply goes to the link layer, which overwrites it once the
   session key is derived, or when the link ends. The session key, IVs and CCM state are overwritten when the link
   ends, the resolving list's identity resolving keys when the host removes them or on a reset. The transport overwrites
@@ -276,7 +281,9 @@ The link layer's security does not depend on the host, and the transport keeps i
   without one the identity address goes on air. Where they name no listed peer, as TrouBLE's zero address does,
   undirected advertising takes the first local key in the list rather than the identity address, a deliberate deviation
   for hosts that give every peer the same key. Advertising whose local key the host removes moves to the identity
-  address, or keeps its last private address where it has no identity address to move to. A peer added again with the same keys keeps its entry and privacy mode; with other keys, or with another
+  address, or keeps its last private address where it has no identity address to move to; advertising that went on air
+  from the identity for want of a local key moves to a private address once a peer brings one, directed advertising
+  together with a new target. A peer added again with the same keys keeps its entry and privacy mode; with other keys, or with another
   peer's identity resolving key, it is refused with Invalid HCI Command Parameters (0x12). Any public or static random
   identity is listed, the zero public address included, which TrouBLE lists with only the local key before any bond
   exists (Core, Vol 4, Part E, 7.8.38; as Zephyr). Removing a peer the list does not hold answers Unknown Connection
@@ -376,24 +383,29 @@ host side.
 
 ## Optional features
 
-Each is off by default:
+Each is off by default but `nrf52832` and `hci`:
 
 | Feature | What it adds |
 |---|---|
 | `nrf52832` (default), `nrf52833`, `nrf51` | The chip. Exactly one. |
+| `hci` (default) | The HCI transport (`hci::Hci`) and its dependencies `bt-hci` and `embedded-io`, and a resolving list of eight peers and TrouBLE's local entry; without it the list holds two. |
 | `coded-phy` | LE Coded on links and extended advertising. nRF52833 only. |
 | `data-length` | Payloads of up to 251 octets. nRF52 chips only, about 1.5 KB more RAM. |
 | `extended-advertising` | Extended advertising instead of legacy advertising. |
 | `directed-advertising` | Directed advertising to a resolvable private address made with the peer's key. |
 | `event-timing` | `Link::next_connection_event`: when the link layer listens next, for input timed to the events. |
-| `embassy-crypto` | The hardware RNG as embassy-crypto's random number driver. |
+| `embassy-crypto` | The hardware RNG as embassy-crypto's random number driver. Turns on `hci`. |
 | `defmt` | Logs, and `defmt::Format` for the public types. |
+| `testing` | Constructors and seams for a host's own tests, hidden from the docs: `Epoch::for_test`, `AclIn::for_test`, `Info::for_test`, `IdentityAddress::valid`, `Link::advertise_drawn` with `directed-advertising`, and the module `testing` (the advertising the link layer task would run, a connection's start and end, and address resolution with the AES in software). For `[dev-dependencies]` only. |
 
 ## The chips
 
 **nRF52832.** The reference: it shares its code with the nRF52833 ([`src/chip/nrf52.rs`](src/chip/nrf52.rs)). Every
-revision is covered: revision 1 gets the workaround for anomalies 102, 106 and 107 that Zephyr's `hal_radio_reset`
-writes, the later revisions the anomaly 182 bit that enables their silicon fix
+revision is covered as nrfx's errata table (`nrf52_erratas.h`) has it, by the part code at FICR `0x1000_0130`, which
+must be 0x06, and the revision code at FICR `0x1000_0134`: code 0x03 needs nothing, codes 0x04 and 0x05 get the
+workaround for anomalies 102, 106 and 107 that Zephyr's `hal_radio_reset` writes, and 0x06, 0x07 and later codes the
+anomaly 182 bit that enables their silicon fix. Where the part word is erased, both codes come from the ROM table at
+`0xF000_0FE0` and `0xF000_0FE8`, and only codes 0x04 and 0x05 get the workaround; any other part code gets nothing
 ([`src/chip/nrf52832.rs`](src/chip/nrf52832.rs)).
 
 **nRF52833.** Same code, with its own errata handling, turnaround timing from Zephyr's `radio_nrf52833.h`, a receiver
@@ -424,8 +436,8 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
   counting that timeout from the last packet before the instant.
 - An `LL_UNKNOWN_RSP`, `LL_REJECT_EXT_IND` or `LL_REJECT_IND` for a procedure of ours that arrives while the
   central's encryption procedure runs ends that procedure instead of the link (the unknown response as Core, Vol 6,
-  Part B, 5.1.3.1 says, the rejections as Zephyr's `ull_cp_rx` takes them), within the limits above (plain only on
-  the first start); an unknown response that names the central's own PHY procedure no longer ends it.
+  Part B, 5.1.3.1 says, the rejections as Zephyr's `ull_cp_rx` takes them), within the limits above, plain or
+  encrypted in every phase; an unknown response that names the central's own PHY procedure no longer ends it.
 - A PDU the encryption procedure does not allow ends the link with MIC Failure (0x3D) instead of 0x24.
 - An encryption event the link layer held back for lack of room is queued before the link's end is reported, and
   holds back the next key request, so the kind of each start stays with its event.
@@ -452,10 +464,11 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
 - A flash request while advertising is served at once, and the sleep goes on to the same advertising event, instead
   of waiting for the rest of the advertising interval, up to 10.24 s; the progress deadline is armed again after it.
   A request that was served leaves no wake behind that would cut the link layer's next sleep short.
-- The resolving list holds eight peers beside TrouBLE's entry with only the local key instead of one, so an
-  application with several bonds keeps resolving each of them; LE Read Resolving List Size reports 9. The checks
-  within the interframe space, of a scan request and of an `AUX_CONNECT_REQ`, try only the keys of the filter accept
-  list's devices, or of the directed advertising's target, instead of every key in the list.
+- With the feature `hci`, the resolving list holds eight peers beside TrouBLE's entry with only the local key instead
+  of one, so an application with several bonds keeps resolving each of them; LE Read Resolving List Size reports 9.
+  Without `hci` it keeps nrf-ble's two entries. The checks within the interframe space, of a scan request and of an
+  `AUX_CONNECT_REQ`, try only the keys of the filter accept list's devices, or of the directed advertising's target,
+  instead of every key in the list.
 - Extended advertising can end after a duration or a number of events (`Link::advertise_limited`), as LE Set Extended
   Advertising Enable asks for, instead of running until a connection or the host's stop.
 - `Link::update_advertising` changes only the data of advertising that runs: it never starts advertising that ended
@@ -466,6 +479,9 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
 - `Info::local_generated` tells whether our address on the air is a resolvable private address the link layer made,
   rather than the random address the host set (`Link::set_identity`, now the address advertising goes out from: the
   device's for legacy advertising, the set's own for extended advertising).
+- `IdentityAddress::new` also refuses a static random address whose 46 random bits are all 0 or all 1, such as the
+  all-ones address erased flash reads as (Core, Vol 6, Part B, 1.3.2.1). LE Add Device To Resolving List checks only
+  the kind, public or static random, so TrouBLE's zero entry is still taken.
 - A wait in thread mode, such as a synchronous RNG fill of the host or an ECB block, ends with `SEV`, so the thread
   executor still runs a task whose wake its `WFE` took, and a synchronous RNG fill arms the data-ready interrupt before
   every sleep instead of once, so a byte the link layer's asynchronous fill takes no longer stalls it.

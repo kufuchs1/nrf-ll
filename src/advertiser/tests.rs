@@ -8,7 +8,7 @@ use crate::{
     crypto::{resolvable_address_with, resolves_with},
     test_aes::software,
 };
-use core::cell::Cell;
+#[cfg(feature = "hci")] use core::cell::Cell;
 
 /// The identity resolving key of the sample of the random address hash
 /// function ah (Core, Vol 3, Part H, D.7), `ec0234a3 57c8ad05 341010a6
@@ -84,7 +84,9 @@ where
 }
 
 /// The bonded peer `index`, one of eight: its public identity, its key and
-/// our local key for it.
+/// our local key for it. Eight fit in the resolving list with the feature
+/// `hci`.
+#[cfg(feature = "hci")]
 pub(super) const fn bonded(index: u8) -> (Peer, [u8; 16], [u8; 16]) {
     (Peer::new([index, 1, 2, 3, 4, 5], false), [0x10_u8.wrapping_add(index); 16], [0x40_u8.wrapping_add(index); 16])
 }
@@ -93,6 +95,7 @@ pub(super) const fn bonded(index: u8) -> (Peer, [u8; 16], [u8; 16]) {
 /// and the resolving list as a host with eight bonds fills it: the zero
 /// public identity with only [`LOCAL_IRK`], as `TrouBLE` lists it, and the
 /// eight [`bonded`] peers in network privacy.
+#[cfg(feature = "hci")]
 pub(super) fn bonded_settings() -> Settings {
     let mut settings = Settings::new();
     assert!(settings.resolving.add_keys(Peer::new([0; 6], false), [0; 16], LOCAL_IRK));
@@ -238,6 +241,23 @@ fn the_peer_the_host_names_selects_the_local_key() {
     assert_eq!(list.local_key(other, false), None);
 }
 
+/// Without the HCI transport the list holds two peers, a host's bonds: a
+/// third is refused, and a listed peer may still take new keys.
+#[cfg(not(feature = "hci"))]
+#[test]
+fn two_peers_fit_without_the_hci_transport() {
+    assert_eq!(RESOLVING_LIST_SIZE, 2);
+    let mut list = Settings::new().resolving;
+    let (first, second, third) = (Peer::new([1; 6], false), Peer::new([2; 6], false), Peer::new([3; 6], false));
+    assert!(list.add_keys(first, [0x11; 16], LOCAL_IRK));
+    assert!(list.add_keys(second, [0x22; 16], LOCAL_IRK));
+    assert!(!list.can_add(third));
+    assert!(!list.add_keys(third, [0x33; 16], LOCAL_IRK));
+    assert!(list.can_add(first));
+    assert!(list.add_keys(first, [0x44; 16], LOCAL_IRK));
+}
+
+#[cfg(feature = "hci")]
 #[test]
 fn eight_peers_fit_beside_the_local_entry_and_each_address_resolves_to_its_own() {
     let settings = bonded_settings();
@@ -260,6 +280,7 @@ fn eight_peers_fit_beside_the_local_entry_and_each_address_resolves_to_its_own()
     assert_eq!(settings.resolve_with(rpa([0x77; 16], [0x12, 0x34, 0x56]), resolves), None);
 }
 
+#[cfg(feature = "hci")]
 #[test]
 fn the_filter_policy_tries_only_the_keys_of_the_accept_list_s_peers() {
     let mut settings = bonded_settings();
@@ -291,6 +312,7 @@ fn the_filter_policy_tries_only_the_keys_of_the_accept_list_s_peers() {
     assert_eq!(tries.get(), 0);
 }
 
+#[cfg(feature = "hci")]
 #[test]
 fn each_peer_keeps_its_own_privacy_mode() {
     let mut settings = bonded_settings();
@@ -313,6 +335,7 @@ fn each_peer_keeps_its_own_privacy_mode() {
     assert!(accepts(&settings, bonded(6).0));
 }
 
+#[cfg(feature = "hci")]
 #[test]
 fn directed_advertising_to_each_peer_takes_that_peer_s_addresses_and_key_alone() {
     for index in 0..8 {
