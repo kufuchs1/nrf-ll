@@ -464,10 +464,11 @@ a `Connection` 1544 and the link layer task's future 2664 on thumbv6m ([`src/chi
 - A flash request while advertising is served at once, and the sleep goes on to the same advertising event, instead
   of waiting for the rest of the advertising interval, up to 10.24 s; the progress deadline is armed again after it.
   A request that was served leaves no wake behind that would cut the link layer's next sleep short.
-- The resolving list holds eight peers beside TrouBLE's entry with only the local key instead of one, so an
-  application with several bonds keeps resolving each of them; LE Read Resolving List Size reports 9. The checks
-  within the interframe space, of a scan request and of an `AUX_CONNECT_REQ`, try only the keys of the filter accept
-  list's devices, or of the directed advertising's target, instead of every key in the list.
+- With the feature `hci`, the resolving list holds eight peers beside TrouBLE's entry with only the local key instead
+  of one, so an application with several bonds keeps resolving each of them; LE Read Resolving List Size reports 9.
+  Without `hci` it keeps nrf-ble's two entries. The checks within the interframe space, of a scan request and of an
+  `AUX_CONNECT_REQ`, try only the keys of the filter accept list's devices, or of the directed advertising's target,
+  instead of every key in the list.
 - Extended advertising can end after a duration or a number of events (`Link::advertise_limited`), as LE Set Extended
   Advertising Enable asks for, instead of running until a connection or the host's stop.
 - `Link::update_advertising` changes only the data of advertising that runs: it never starts advertising that ended
