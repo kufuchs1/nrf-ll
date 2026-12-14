@@ -35,10 +35,13 @@ cortex-m-rt = { git = "https://github.com/rust-embedded/cortex-m", branch = "mai
 defmt = { git = "https://github.com/knurling-rs/defmt", branch = "main", version = "1" }
 defmt-rtt = { git = "https://github.com/knurling-rs/defmt", branch = "main" }
 panic-probe = { git = "https://github.com/knurling-rs/defmt", branch = "main", features = ["print-defmt"] }
+# `unsafe-assume-single-core`: the nRF52 chips have one core, and Embassy's
+# interrupt executor requires the feature.
 embassy-executor = { git = "https://github.com/embassy-rs/embassy", branch = "main", features = [
     "platform-cortex-m",
     "executor-thread",
     "executor-interrupt",
+    "unsafe-assume-single-core",
     "defmt",
 ] }
 embassy-futures = { git = "https://github.com/embassy-rs/embassy", branch = "main" }
